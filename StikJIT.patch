@@ -1,0 +1,4017 @@
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+new file mode 100644
+index 0000000000..9c6e90b46a
+--- /dev/null
++++ b/.github/workflows/build.yml
+@@ -0,0 +1,157 @@
++name: Build packages
++
++on:
++  workflow_call:
++    inputs:
++      platform:
++        required: true
++        type: number
++      platform_name:
++        required: true
++        type: string
++      release:
++        default: false
++        type: boolean
++
++permissions:
++  contents: read
++
++jobs:
++  build:
++    runs-on: xcode-27
++    timeout-minutes: 90
++    defaults:
++      run:
++        shell: bash
++    env:
++      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
++      HOMEBREW_NO_AUTO_UPDATE: 1
++      PLATFORM: ${{ inputs.platform }}
++      PLATFORM_NAME: ${{ inputs.platform_name }}
++      RELEASE: ${{ inputs.release && '1' || '0' }}
++      BUILTIN_STIKJIT: ${{ inputs.platform == 2 && '1' || '0' }}
++      SLIMMED: 1
++      RUNNER: 0
++      # Keep the identifier used by existing installations as a literal string.
++      AMETHYST_BUNDLE_ID: org.angelauramc.amethyst.95J8WZ4TN8
++    steps:
++      - name: Checkout repository and submodules
++        uses: actions/checkout@v7
++        with:
++          submodules: recursive
++          persist-credentials: false
++
++      - name: Set up JDK 8
++        uses: actions/setup-java@v6
++        with:
++          distribution: zulu
++          java-version: '8'
++
++      - name: Install build tools
++        run: |
++          brew install make ldid xcodegen
++          # Keep legacy CMake projects building after the runners adopt CMake 4.
++          python3 -m venv "$RUNNER_TEMP/amethyst-tools"
++          "$RUNNER_TEMP/amethyst-tools/bin/python3" -m pip install --disable-pip-version-check cmake==3.31.10
++          echo "$RUNNER_TEMP/amethyst-tools/bin" >> "$GITHUB_PATH"
++          echo "BOOTJDK=$JAVA_HOME/bin" >> "$GITHUB_ENV"
++
++      - name: Check toolchain and packaging tests
++        run: |
++          xcodebuild -version
++          xcrun --sdk iphoneos swiftc --version
++          cmake --version
++          "$BOOTJDK/javac" -version
++          gmake --version
++          bash -n scripts/build-stikjit-helper.sh
++          bash -n scripts/build-ondevice-pairing.sh
++          plutil -lint Natives/Info.plist Natives/resources/{en,zh-Hans,zh-Hant}.lproj/Localizable.strings
++          python3 -m unittest discover -s tests -v
++
++      - name: Restore Java runtimes and pinned StikJIT source
++        uses: actions/cache@v6
++        with:
++          path: |
++            depends/java-8-openjdk
++            depends/java-17-openjdk
++            depends/java-21-openjdk
++            depends/java-25-openjdk
++            depends/stikjit/*/StikJIT-source.tar.gz
++            depends/ondevice-pairing
++          key: amethyst-dependencies-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Makefile', 'scripts/build-stikjit-helper.sh', 'scripts/build-ondevice-pairing.sh') }}
++
++      - name: Preserve the existing app identifier
++        run: |
++          python3 - <<'PY'
++          import os
++          from pathlib import Path
++          import plistlib
++
++          path = Path("Natives/Info.plist")
++          info = plistlib.loads(path.read_bytes())
++          info["CFBundleIdentifier"] = os.environ["AMETHYST_BUNDLE_ID"]
++          path.write_bytes(plistlib.dumps(info, sort_keys=False))
++          print("CI bundle identifier:", info["CFBundleIdentifier"])
++          PY
++
++      - name: Build packages
++        run: |
++          jobs="$(sysctl -n hw.ncpu)"
++          if [ "$PLATFORM" = 2 ]; then
++            gmake -j"$jobs" dsym package
++            gmake -j"$jobs" package TROLLSTORE_JIT_ENT=1
++          elif [ "$PLATFORM" = 3 ]; then
++            gmake -j"$jobs" dsym package TROLLSTORE_JIT_ENT=1
++          else
++            gmake -j"$jobs" dsym package
++          fi
++
++      - name: Verify packaged app and JIT helper
++        run: python3 scripts/verify-ci-packages.py "$PLATFORM_NAME" --bundle-id "$AMETHYST_BUNDLE_ID"
++
++      - name: Upload regular IPA
++        if: inputs.platform != 3
++        uses: actions/upload-artifact@v7
++        with:
++          name: org.angelauramc.amethyst-${{ inputs.platform_name }}.ipa
++          path: artifacts/org.angelauramc.amethyst-*-${{ inputs.platform_name }}.ipa
++          if-no-files-found: error
++
++      - name: Upload slimmed IPA
++        if: inputs.platform != 3
++        uses: actions/upload-artifact@v7
++        with:
++          name: org.angelauramc.amethyst.slimmed-${{ inputs.platform_name }}.ipa
++          path: artifacts/org.angelauramc.amethyst.slimmed-*-${{ inputs.platform_name }}.ipa
++          if-no-files-found: error
++
++      - name: Upload TrollStore package
++        if: inputs.platform == 2 || inputs.platform == 3
++        uses: actions/upload-artifact@v7
++        with:
++          name: org.angelauramc.amethyst-${{ inputs.platform_name }}-trollstore.tipa
++          path: artifacts/org.angelauramc.amethyst-*-${{ inputs.platform_name }}-trollstore.tipa
++          if-no-files-found: error
++
++      - name: Upload slimmed TrollStore package
++        if: inputs.platform == 2 || inputs.platform == 3
++        uses: actions/upload-artifact@v7
++        with:
++          name: org.angelauramc.amethyst.slimmed-${{ inputs.platform_name }}-trollstore.tipa
++          path: artifacts/org.angelauramc.amethyst.slimmed-*-${{ inputs.platform_name }}-trollstore.tipa
++          if-no-files-found: error
++
++      - name: Upload debug symbols
++        uses: actions/upload-artifact@v7
++        with:
++          name: AngelAuraAmethyst-${{ inputs.platform_name }}.dSYM
++          path: artifacts/AngelAuraAmethyst.dSYM
++          if-no-files-found: error
++
++      - name: Upload JIT helper debug symbols
++        if: inputs.platform == 2 && !inputs.release
++        uses: actions/upload-artifact@v7
++        with:
++          name: AmethystJITHelper-${{ inputs.platform_name }}.dSYM
++          path: Natives/build/AmethystJITHelper.dSYM
++          if-no-files-found: error
+diff --git a/.github/workflows/development.yml b/.github/workflows/development.yml
+index 0c2c86b8ba..1be4a3ede4 100644
+--- a/.github/workflows/development.yml
++++ b/.github/workflows/development.yml
+@@ -3,125 +3,23 @@ name: Development build
+ on:
+   pull_request:
+     branches-ignore:
+-      - 'l10n_main'
+-    types: [opened, reopened]
++      - l10n_main
+   push:
+     branches-ignore:
+-      - 'l10n_main'
++      - l10n_main
+   workflow_dispatch:
+ 
+-jobs:
+-  build:
+-    name: Development build
+-    strategy:
+-      matrix:
+-        include:
+-          - platform: 2
+-            platform_name: ios
+-    
+-    runs-on: J316sAP
+-    steps:
+-      - name: Remove work folders
+-        run: |
+-          echo "before"
+-          ls -lah ./
+-          rm -rf ./* || true
+-          rm -rf ./.??* || true
+-          echo "after"
+-          ls -lah ./
+-          
+-      - name: Checkout repository
+-        uses: actions/checkout@main
+-
+-      - name: Checkout repository submodules
+-        run: git submodule update --init --recursive
+-
+-      - name: Get gl4es latest commit hash
+-        id: gl4es-sha
+-        run: echo "::set-output name=sha::$(echo $(git ls-remote https://github.com/PojavLauncherTeam/gl4es-114-extra refs/heads/master | grep -io '^\S*'))"
+-        shell: bash
+-
+-      - name: Cache gl4es
+-        uses: actions/cache@main
+-        if: false # use gl4es 1.1.5
+-        id: gl4es-cache
+-        with:
+-          path: gl4es/libs
+-          key: gl4es-holy-ios-shared-2-${{ steps.gl4es-sha.outputs.sha }}
+-
+-      - name: Get gl4es
+-        if: false && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        uses: actions/checkout@main
+-        with:
+-          repository: 'PojavLauncherTeam/gl4es-114-extra'
+-          path: 'gl4es'
+-
+-      - name: Build gl4es
+-        if: false && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        continue-on-error: true
+-        run: |
+-          cd gl4es
+-          git config user.email "github-actions@users.noreply.github.com"
+-          git config user.name "github-actions"
+-          export PATH=/opt/procursus/bin:$PATH
+-          wget https://github.com/leetal/ios-cmake/raw/master/ios.toolchain.cmake
+-          cmake -B build -DCMAKE_TOOLCHAIN_FILE=ios.toolchain.cmake -DDEFAULT_ES=2 \
+-            -DNOX11=ON -DNOEGL=OFF -DSTATICLIB=OFF -DPLATFORM=OS64 \
+-            -DCMAKE_C_FLAGS=-Wno-error=implicit-function-declaration
+-          cmake --build build --config RelWithDebInfo --target GL
+-          cp -R lib/libGL.dylib ../Natives/resources/Frameworks/libgl4es_114.dylib
+-          
+-      - name: Push gl4es
+-        if: false && github.event != 'pull_request' && github.ref_name == 'main' && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        continue-on-error: true
+-        run: |
+-          git add Natives/resources/Frameworks/libgl4es_114.dylib
+-          git commit -am "CI: Update gl4es"
+-          git push
++permissions:
++  contents: read
+ 
+-      - name: Build for ${{ matrix.platform_name }}
+-        run: |
+-          export PATH=/opt/homebrew/bin:$PATH
+-          export SLIMMED=1
+-          if [ "${{ matrix.platform_name }}" == "ios" ]; then
+-            # Build ipa and tipa for iOS
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }}
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }} TROLLSTORE_JIT_ENT=1
+-          elif [ "${{ matrix.platform_name }}" == "tvos" ]; then
+-            # Build tipa only for tvOS
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }} TROLLSTORE_JIT_ENT=1
+-          else
+-            # Build ipa only for everything else
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }}
+-          fi
++concurrency:
++  group: development-${{ github.event.pull_request.number || github.ref }}
++  cancel-in-progress: true
+ 
+-      - name: Upload regular ipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: org.angelauramc.amethyst-${{ matrix.platform_name }}.ipa
+-          path: artifacts/org.angelauramc.amethyst-*-${{ matrix.platform_name }}.ipa
+-
+-      - name: Upload regular tipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: org.angelauramc.amethyst-${{ matrix.platform_name }}-trollstore.tipa
+-          path: artifacts/org.angelauramc.amethyst-*-${{ matrix.platform_name }}-trollstore.tipa
+-
+-      - name: Upload slimmed ipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: org.angelauramc.amethyst.slimmed-${{ matrix.platform_name }}.ipa
+-          path: artifacts/org.angelauramc.amethyst.slimmed-*-${{ matrix.platform_name }}.ipa
+-
+-      - name: Upload slimmed tipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: org.angelauramc.amethyst.slimmed-${{ matrix.platform_name }}-trollstore.tipa
+-          path: artifacts/org.angelauramc.amethyst.slimmed-*-${{ matrix.platform_name }}-trollstore.tipa
+-
+-      - name: Upload PojavLauncher.dSYM
+-        uses: actions/upload-artifact@main
+-        if: matrix.platform_name == 'ios'
+-        with:
+-          name: AngelAuraAmethyst.dSYM
+-          path: artifacts/AngelAuraAmethyst.dSYM
++jobs:
++  build:
++    name: iOS with built-in StikJIT
++    uses: ./.github/workflows/build.yml
++    with:
++      platform: 2
++      platform_name: ios
+diff --git a/.github/workflows/release.yml b/.github/workflows/release.yml
+index 29b44b5dbb..7b3b5ec7c4 100644
+--- a/.github/workflows/release.yml
++++ b/.github/workflows/release.yml
+@@ -1,12 +1,16 @@
+ name: Release build
+ 
+ on:
+-  workflow_dispatch
++  workflow_dispatch:
++
++permissions:
++  contents: read
+ 
+ jobs:
+   build:
+-    name: Release build
++    name: Release (${{ matrix.platform_name }})
+     strategy:
++      fail-fast: false
+       matrix:
+         include:
+           - platform: 2
+@@ -17,138 +21,8 @@ jobs:
+             platform_name: iossimulator
+           - platform: 8
+             platform_name: tvossimulator
+-    
+-    runs-on: MacStadium
+-    steps:
+-      - name: Remove work folders
+-        env:
+-          password: ${{ secrets.ELLIE_MINI_SECRET }}
+-        run: |
+-          echo "before"
+-          ls -lah ./
+-          echo $password | sudo -S rm -rf ./* || true
+-          echo $password | sudo -S rm -rf ./.??* || true
+-          echo "after"
+-          ls -lah ./
+-          
+-      - name: Checkout repository
+-        uses: actions/checkout@main
+-
+-      - name: Checkout repository submodules
+-        run: git submodule update --init --recursive
+-
+-      - name: Get gl4es latest commit hash
+-        id: gl4es-sha
+-        run: echo "::set-output name=sha::$(echo $(git ls-remote https://github.com/PojavLauncherTeam/gl4es-114-extra refs/heads/master | grep -io '^\S*'))"
+-        shell: bash
+-
+-      - name: Cache gl4es
+-        uses: actions/cache@main
+-        if: false # use gl4es 1.1.5
+-        id: gl4es-cache
+-        with:
+-          path: gl4es/libs
+-          key: gl4es-holy-ios-shared-2-${{ steps.gl4es-sha.outputs.sha }}
+-
+-      - name: Get gl4es
+-        if: false && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        uses: actions/checkout@main
+-        with:
+-          repository: 'PojavLauncherTeam/gl4es-114-extra'
+-          path: 'gl4es'
+-
+-      - name: Build gl4es
+-        if: false && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        continue-on-error: true
+-        run: |
+-          cd gl4es
+-          git config --global user.email "github-actions@users.noreply.github.com"
+-          git config --global user.name "github-actions"
+-          export PATH=/opt/procursus/bin:$PATH
+-          wget https://github.com/leetal/ios-cmake/raw/master/ios.toolchain.cmake
+-          cmake -B build -DCMAKE_TOOLCHAIN_FILE=ios.toolchain.cmake -DDEFAULT_ES=2 \
+-            -DNOX11=ON -DNOEGL=OFF -DSTATICLIB=OFF -DPLATFORM=OS64 \
+-            -DCMAKE_C_FLAGS=-Wno-error=implicit-function-declaration
+-          cmake --build build --config RelWithDebInfo --target GL
+-          cp -R lib/libGL.dylib ../Natives/resources/Frameworks/libgl4es_114.dylib
+-          
+-      - name: Push gl4es
+-        if: false && github.event != 'pull_request' && github.ref_name == 'main' && steps.gl4es-cache.outputs.cache-hit != 'true'
+-        continue-on-error: true
+-        run: |
+-          git add Natives/resources/Frameworks/libgl4es_114.dylib
+-          git commit -am "CI: Update gl4es"
+-          git push
+-          
+-      - name: Get JRE8
+-        uses: dawidd6/action-download-artifact@v2
+-        with:
+-          github_token: ${{secrets.GITHUB_TOKEN}}
+-          workflow: build.yml
+-          path: depends
+-          workflow_conclusion: success
+-          allow_forks: false
+-          repo: PojavLauncherTeam/android-openjdk-build-multiarch
+-          branch: buildjre8
+-          name: jre8-ios-aarch64
+-
+-      - name: Get JRE17
+-        uses: dawidd6/action-download-artifact@v2
+-        with:
+-          github_token: ${{secrets.GITHUB_TOKEN}}
+-          workflow: build.yml
+-          path: depends
+-          workflow_conclusion: success
+-          allow_forks: false
+-          repo: PojavLauncherTeam/android-openjdk-build-multiarch
+-          branch: buildjre17-21
+-          name: jre17-ios-aarch64
+-
+-      - name: Get JRE21
+-        uses: dawidd6/action-download-artifact@v2
+-        with:
+-          github_token: ${{secrets.GITHUB_TOKEN}}
+-          workflow: build.yml
+-          path: depends
+-          workflow_conclusion: completed
+-          allow_forks: false
+-          repo: PojavLauncherTeam/android-openjdk-build-multiarch
+-          branch: buildjre17-21
+-          name: jre21-ios-aarch64
+-
+-      - name: Build for ${{ matrix.platform_name }}
+-        env:
+-          password: ${{ secrets.ELLIE_MINI_SECRET }}
+-        run: |
+-          export PATH=/opt/procursus/bin:/opt/homebrew/bin:$PATH
+-          export RUNNER=1
+-          if [ "${{ matrix.platform_name }}" == "ios" ]; then
+-            # Build ipa and tipa for iOS
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }}
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }} TROLLSTORE_JIT_ENT=1
+-          elif [ "${{ matrix.platform_name }}" == "tvos" ]; then
+-            # Build tipa only for tvOS
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }} TROLLSTORE_JIT_ENT=1
+-          else
+-            # Build ipa only for everything else
+-            gmake -j$(sysctl -n hw.ncpu) dsym package PLATFORM=${{ matrix.platform }}
+-          fi
+-
+-      - name: Upload regular ipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: net.kdt.pojavlauncher-${{ matrix.platform_name }}.ipa
+-          path: artifacts/net.kdt.pojavlauncher-*-${{ matrix.platform_name }}.ipa
+-
+-      - name: Upload regular tipa
+-        uses: actions/upload-artifact@main
+-        with:
+-          name: net.kdt.pojavlauncher-${{ matrix.platform_name }}.tipa
+-          path: artifacts/net.kdt.pojavlauncher-*-${{ matrix.platform_name }}-trollstore.tipa
+-
+-      - name: Upload PojavLauncher.dSYM
+-        uses: actions/upload-artifact@main
+-        if: matrix.platform_name == 'ios'
+-        with:
+-          name: PojavLauncher.dSYM
+-          path: artifacts/PojavLauncher.dSYM
++    uses: ./.github/workflows/build.yml
++    with:
++      platform: ${{ matrix.platform }}
++      platform_name: ${{ matrix.platform_name }}
++      release: true
+diff --git a/.gitignore b/.gitignore
+index 4e9aa142f5..c29daa3daa 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,3 +14,4 @@ project.xcworkspace/
+ /depends
+ /Natives/config.h
+ entitlements.codesign.xml
++__pycache__/
+diff --git a/JITHelper/AmethystJITHelper.swift b/JITHelper/AmethystJITHelper.swift
+new file mode 100644
+index 0000000000..a6a0b17a65
+--- /dev/null
++++ b/JITHelper/AmethystJITHelper.swift
+@@ -0,0 +1,82 @@
++import Foundation
++import StikJIT
++
++// Blocking StikJIT calls must remain ordered on a dedicated queue, separate
++// from the host process that participates in the Universal JIT protocol.
++@objc(AmethystJITHelperHandler)
++final class AmethystJITHelperHandler: NSObject, NSExtensionRequestHandling {
++    private static let queue = DispatchQueue(label: "org.angelauramc.amethyst.jit-helper")
++
++    func beginRequest(with context: NSExtensionContext) {
++        let request = (context.inputItems.first as? NSExtensionItem)?.userInfo?["amethyst-jit-request"] as? [String: Any]
++        Self.queue.async {
++            let response = Self.handle(request)
++            let item = NSExtensionItem()
++            item.userInfo = ["amethyst-jit-response": response]
++            context.completeRequest(returningItems: [item], completionHandler: nil)
++        }
++    }
++
++    private static func handle(_ request: [String: Any]?) -> [String: Any] {
++        let manager = FileManager.default
++        let root = manager.urls(for: .libraryDirectory, in: .userDomainMask)[0]
++            .appendingPathComponent("StikJIT", isDirectory: true)
++        let paths = DDIPaths.default(in: root)
++        func response(_ success: Bool, _ message: String) -> [String: Any] {
++            var result: [String: Any] = ["success": success, "message": message]
++            if let present = StikJIT.isTXMPresent { result["txmPresent"] = present }
++            return result
++        }
++        func report(_ stage: StikJIT.PreparationStage) {
++            NSLog("[AmethystStikJIT] prepare: %@", String(describing: stage))
++        }
++        do {
++            guard let request, let operation = request["operation"] as? String,
++                  ["prepare", "enable", "resetDDI"].contains(operation) else {
++                throw failure("Invalid JIT helper request.")
++            }
++            try manager.createDirectory(at: root, withIntermediateDirectories: true)
++            // A cancelled/crashed extension cannot execute defer. Remove only
++            // our own protected temporary records on the next serial request.
++            let leftovers = (try? manager.contentsOfDirectory(at: manager.temporaryDirectory,
++                includingPropertiesForKeys: nil)) ?? []
++            for file in leftovers where file.lastPathComponent.hasPrefix("amethyst-jit-pairing-") && file.pathExtension == "plist" {
++                try? manager.removeItem(at: file)
++            }
++            if operation == "resetDDI" {
++                try StikJIT.resetCachedDDI(at: paths)
++                return response(true, "Developer Disk Image cache reset.")
++            }
++            guard let pairing = request["pairingData"] as? Data, !pairing.isEmpty else {
++                throw failure("The pairing file is missing.")
++            }
++            let pairingURL = manager.temporaryDirectory.appendingPathComponent("amethyst-jit-pairing-\(UUID().uuidString).plist")
++            defer { try? manager.removeItem(at: pairingURL) }
++            try pairing.write(to: pairingURL, options: [.atomic, .completeFileProtection])
++            if operation == "prepare" {
++                switch StikJIT.prepareDevice(pairingFile: pairingURL, paths: paths, progress: report) {
++                case .ready:
++                    return response(true, "The device is ready.")
++                case .unreachable(let reason), .preparationFailed(let reason):
++                    return response(false, reason)
++                }
++            }
++            guard let pid = request["targetPID"] as? Int32, pid > 0, pid != getpid(),
++                  let script = request["scriptBase64"] as? String, !script.isEmpty else {
++                throw failure("The target process or Universal JIT script is missing.")
++            }
++            try StikJIT.enableJIT(targetPID: pid, pairingFile: pairingURL, ddiPaths: paths,
++                script: .customBase64(script), forceScript: request["forceScript"] as? Bool ?? false,
++                preparationProgress: report,
++                progress: { NSLog("[AmethystStikJIT] %@", $0) })
++            // On TXM devices this returns only after the host's script detaches.
++            return response(true, "JIT session completed.")
++        } catch {
++            return response(false, error.localizedDescription)
++        }
++    }
++
++    private static func failure(_ message: String) -> NSError {
++        NSError(domain: "AmethystJITHelper", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
++    }
++}
+diff --git a/JITHelper/Info.plist b/JITHelper/Info.plist
+new file mode 100644
+index 0000000000..4155899624
+--- /dev/null
++++ b/JITHelper/Info.plist
+@@ -0,0 +1,31 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
++<plist version="1.0">
++<dict>
++    <key>CFBundleDisplayName</key><string>Amethyst JIT Helper</string>
++    <key>CFBundleExecutable</key><string>AmethystJITHelper</string>
++    <key>CFBundleIdentifier</key><string>org.angelauramc.amethyst.JITHelper</string>
++    <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
++    <key>CFBundleName</key><string>AmethystJITHelper</string>
++    <key>CFBundlePackageType</key><string>XPC!</string>
++    <key>CFBundleShortVersionString</key><string>1.0</string>
++    <key>CFBundleVersion</key><string>1.0</string>
++    <key>MinimumOSVersion</key><string>17.4</string>
++    <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
++    <key>NSExtension</key>
++    <dict>
++        <key>NSExtensionAttributes</key>
++        <dict><key>NSExtensionActivationRule</key><string>FALSEPREDICATE</string></dict>
++        <key>NSExtensionContextClass</key><string>NSExtensionContext</string>
++        <key>NSExtensionContextHostClass</key><string>NSExtensionContext</string>
++        <key>NSExtensionPointIdentifier</key><string>com.apple.ar.viewer</string>
++        <key>NSExtensionPrincipalClass</key><string>AmethystJITHelperHandler</string>
++    </dict>
++    <key>XPCService</key>
++    <dict>
++        <key>ServiceType</key><string>Application</string>
++        <key>_MultipleInstances</key><true/>
++        <key>_ProcessType</key><string>App</string>
++    </dict>
++</dict>
++</plist>
+diff --git a/JITHelper/StikJIT/JITMemory.swift b/JITHelper/StikJIT/JITMemory.swift
+new file mode 100644
+index 0000000000..dfc4076bb8
+--- /dev/null
++++ b/JITHelper/StikJIT/JITMemory.swift
+@@ -0,0 +1,59 @@
++// Amethyst's StikJIT memory preparation fix. Licensed under MPL-2.0.
++import Foundation
++
++enum JITMemory {
++    static let pageSize: UInt64 = 16384
++    static let commandsPerBatch = 128
++
++    enum Failure: LocalizedError {
++        case invalidRange
++        case rejectedWrite(UInt64, String)
++
++        var errorDescription: String? {
++            switch self {
++            case .invalidRange:
++                return "Invalid JIT memory range."
++            case .rejectedWrite(let address, let response):
++                return "JIT page preparation failed at 0x\(String(address, radix: 16)): \(response)"
++            }
++        }
++    }
++
++    // Keep batching, but encode every address bit. The upstream nine-digit
++    // format truncates JVM mappings such as 0x7000000000 to 0x000000000.
++    static func packet(address: UInt64) -> [UInt8] {
++        let hex = String(address, radix: 16)
++        let body = Array(("M" + String(repeating: "0", count: 16 - hex.count) + hex + ",1:69").utf8)
++        let checksum = body.reduce(UInt8(0)) { $0 &+ $1 }
++        let digits = Array("0123456789abcdef".utf8)
++        return [UInt8(ascii: "$")] + body + [UInt8(ascii: "#"),
++            digits[Int(checksum >> 4)], digits[Int(checksum & 15)]]
++    }
++
++    @discardableResult
++    static func prepare(address: UInt64, length: UInt64,
++                        send: ([UInt8]) throws -> Void,
++                        receive: () throws -> String) throws -> Int {
++        guard length > 0 else { return 0 }
++        let (lastByte, overflow) = address.addingReportingOverflow(length - 1)
++        guard !overflow else { throw Failure.invalidRange }
++        let firstPage = address & ~(pageSize - 1)
++        let pageCount = Int((lastByte - firstPage) / pageSize + 1)
++
++        for batchStart in stride(from: 0, to: pageCount, by: commandsPerBatch) {
++            let count = min(commandsPerBatch, pageCount - batchStart)
++            var buffer = [UInt8]()
++            for page in batchStart..<(batchStart + count) {
++                buffer += packet(address: firstPage + UInt64(page) * pageSize)
++            }
++            try send(buffer)
++            for page in batchStart..<(batchStart + count) {
++                let response = try receive()
++                guard response == "OK" else {
++                    throw Failure.rejectedWrite(firstPage + UInt64(page) * pageSize, response)
++                }
++            }
++        }
++        return pageCount
++    }
++}
+diff --git a/JITHelper/StikJIT/ScriptRunner.swift b/JITHelper/StikJIT/ScriptRunner.swift
+new file mode 100644
+index 0000000000..14c8ff589c
+--- /dev/null
++++ b/JITHelper/StikJIT/ScriptRunner.swift
+@@ -0,0 +1,131 @@
++// StikJIT 2.0.1, modified by Amethyst under MPL-2.0.
++// Upstream: StikDebug/StikJIT b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a.
++// Preserve full addresses, validate each page write, and stop JS on failure.
++import Foundation
++import JavaScriptCore
++@_implementationOnly import idevice
++
++final class ScriptRunner {
++
++    private let targetPID: Int32
++    private let debugProxy: OpaquePointer
++    private let script: StikJIT.Script
++    private let progress: (String) -> Void
++    private var context: JSContext?
++    private var executionError: StikJITError?
++
++    init(targetPID: Int32, debugProxy: OpaquePointer, script: StikJIT.Script, progress: @escaping (String) -> Void) {
++        self.targetPID = targetPID
++        self.debugProxy = debugProxy
++        self.script = script
++        self.progress = progress
++    }
++
++    func run() throws {
++        let source = try BundledScript.source(for: script)
++
++        guard let context = JSContext() else { throw StikJITError.scriptUnavailable }
++        self.context = context
++
++        context.exceptionHandler = { [weak self] _, value in
++            let detail = value?.toString() ?? "unknown JavaScript exception"
++            self?.recordExecutionError(.scriptExecution(detail))
++        }
++
++        let getPID: @convention(block) () -> Int = { [targetPID] in Int(targetPID) }
++        let send: @convention(block) (String?) -> String = { [weak self] command in
++            guard let self, let command else { return "" }
++            guard let response = self.sendCommand(command) else {
++                self.raiseExecutionError()
++                return ""
++            }
++            return response
++        }
++        let prepare: @convention(block) (Double, Double) -> String = { [weak self] address, length in
++            guard let self else { return "" }
++            // JS numbers must be exact integers, otherwise conversion can trap
++            // or silently prepare a different region.
++            guard address <= 9007199254740991, length <= 9007199254740991,
++                  let address = UInt64(exactly: address), let length = UInt64(exactly: length) else {
++                self.recordExecutionError(.scriptExecution("Invalid JIT memory range."))
++                self.raiseExecutionError()
++                return ""
++            }
++            guard let response = self.prepareMemoryRegion(address, length: length) else {
++                self.raiseExecutionError()
++                return ""
++            }
++            return response
++        }
++        let log: @convention(block) (JSValue?) -> Void = { [weak self] value in
++            self?.progress(value?.toString() ?? "")
++        }
++
++        context.setObject(getPID,  forKeyedSubscript: "get_pid" as NSString)
++        context.setObject(send,    forKeyedSubscript: "send_command" as NSString)
++        context.setObject(prepare, forKeyedSubscript: "prepare_memory_region" as NSString)
++        context.setObject(log,     forKeyedSubscript: "log" as NSString)
++
++        progress("Running \(script.name) against pid \(targetPID)…")
++        // JITSession invokes run() on a temporary ScriptRunner. Keep it alive
++        // across the C/JS call so optimized builds cannot clear weak callbacks.
++        withExtendedLifetime(self) {
++            _ = context.evaluateScript(source)
++        }
++        if let executionError { throw executionError }
++        progress("JIT script finished (region blessed, detached).")
++    }
++
++    private func sendCommand(_ command: String) -> String? {
++        guard let handle = command.withCString({ debugserver_command_new($0, nil, 0) }) else {
++            recordExecutionError(.scriptExecution("Failed to create debugserver command."))
++            return nil
++        }
++        defer { debugserver_command_free(handle) }
++        var response: UnsafeMutablePointer<CChar>?
++        defer { if let response { idevice_string_free(response) } }
++        if let error = debug_proxy_send_command(debugProxy, handle, &response) {
++            recordExecutionError(IdeviceFFI.consume(error, fallback: "send_command"))
++            return nil
++        }
++        guard let response else { return "" }
++        return String(cString: response)
++    }
++
++    private func prepareMemoryRegion(_ address: UInt64, length: UInt64) -> String? {
++        do {
++            let pageCount = try JITMemory.prepare(address: address, length: length, send: { buffer in
++                let error = buffer.withUnsafeBytes { rawBuffer in
++                    debug_proxy_send_raw(self.debugProxy, rawBuffer.bindMemory(to: UInt8.self).baseAddress!, UInt(buffer.count))
++                }
++                if let error { throw IdeviceFFI.consume(error, fallback: "debug_proxy_send_raw") }
++            }, receive: {
++                var response: UnsafeMutablePointer<CChar>?
++                let readError = debug_proxy_read_response(self.debugProxy, &response)
++                defer { if let response { idevice_string_free(response) } }
++                if let readError {
++                    throw IdeviceFFI.consume(readError, fallback: "debug_proxy_read_response")
++                }
++                guard let response else { return "missing response" }
++                return String(cString: response)
++            })
++            progress("Blessed \(pageCount) JIT page(s) at 0x\(String(address, radix: 16))")
++            return "OK"
++        } catch {
++            recordExecutionError((error as? StikJITError) ?? .scriptExecution(error.localizedDescription))
++            return nil
++        }
++    }
++
++    private func recordExecutionError(_ error: StikJITError) {
++        if executionError == nil {
++            executionError = error
++            progress(error.localizedDescription)
++        }
++    }
++
++    private func raiseExecutionError() {
++        guard let context, let executionError else { return }
++        context.exception = JSValue(newErrorFromMessage: executionError.localizedDescription, in: context)
++    }
++}
+diff --git a/JITHelper/main.m b/JITHelper/main.m
+new file mode 100644
+index 0000000000..ddf7460c2e
+--- /dev/null
++++ b/JITHelper/main.m
+@@ -0,0 +1,9 @@
++#import <Foundation/Foundation.h>
++
++extern int NSExtensionMain(int argc, char *argv[]);
++
++int main(int argc, char *argv[]) {
++    @autoreleasepool {
++        return NSExtensionMain(argc, argv);
++    }
++}
+diff --git a/JITPairing/AmethystPairing.h b/JITPairing/AmethystPairing.h
+new file mode 100644
+index 0000000000..0815269b82
+--- /dev/null
++++ b/JITPairing/AmethystPairing.h
+@@ -0,0 +1,9 @@
++#import <Foundation/Foundation.h>
++
++// Loaded only by supported iOS device builds. The host does not link this
++// framework, so other targets and older iOS versions keep their current setup.
++@protocol AmethystPairingSession <NSObject>
++- (void)startWithProgress:(void (^)(NSString *stage, NSString *value))progress
++              completion:(void (^)(NSData *record, NSError *error))completion;
++- (void)cancel;
++@end
+diff --git a/JITPairing/AmethystPairing.m b/JITPairing/AmethystPairing.m
+new file mode 100644
+index 0000000000..2e7cc193c7
+--- /dev/null
++++ b/JITPairing/AmethystPairing.m
+@@ -0,0 +1,299 @@
++#import "AmethystPairing.h"
++#import <AVFoundation/AVFoundation.h>
++#import <UIKit/UIKit.h>
++#import <UserNotifications/UserNotifications.h>
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <unistd.h>
++#include "idevice.h"
++
++static NSString *const PINNotification = @"amethyst.pairing.pin";
++
++static NSError *PairingError(NSString *key) {
++    return [NSError errorWithDomain:@"AmethystPairing" code:1
++        userInfo:@{NSLocalizedDescriptionKey: NSLocalizedString(key, nil)}];
++}
++
++static NSError *ConsumeError(IdeviceFfiError *error) {
++    if (!error) return nil;
++    // Do not log protocol errors or include protocol payloads in the UI.
++    idevice_error_free(error);
++    return PairingError(@"jit.pairing.error.handshake");
++}
++
++@interface AmethystPairingService : NSObject <AmethystPairingSession, NSNetServiceDelegate> {
++    int _listener, _connection;
++    BOOL _cancelled, _finished;
++}
++@property(nonatomic, copy) NSString *hostname;
++@property(nonatomic, copy) void (^progress)(NSString *, NSString *);
++@property(nonatomic, copy) void (^completion)(NSData *, NSError *);
++@property(nonatomic) NSNetService *service;
++@property(nonatomic) NSError *terminalError;
++@property(nonatomic) AVAudioEngine *audio;
++@property(nonatomic) AVAudioPlayerNode *player;
++@property(nonatomic, copy) NSString *oldCategory, *oldMode;
++@property(nonatomic) AVAudioSessionCategoryOptions oldOptions;
++@property(nonatomic) UIBackgroundTaskIdentifier backgroundTask;
++- (BOOL)isCancelled;
++- (void)stopWithError:(NSError *)error;
++@end
++
++static void PairingPIN(const char *pin, void *context) {
++    AmethystPairingService *session = (__bridge AmethystPairingService *)context;
++    NSString *value = pin ? [NSString stringWithUTF8String:pin] : nil;
++    if (!value.length) return;
++    dispatch_async(dispatch_get_main_queue(), ^{
++        if (session.isCancelled || !session.progress) return;
++        session.progress(@"pin", value);
++        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
++        content.title = NSLocalizedString(@"jit.pairing.pin.title", nil);
++        content.body = [NSString stringWithFormat:NSLocalizedString(@"jit.pairing.pin.body", nil), value];
++        content.sound = UNNotificationSound.defaultSound;
++        [UNUserNotificationCenter.currentNotificationCenter addNotificationRequest:
++            [UNNotificationRequest requestWithIdentifier:PINNotification content:content trigger:nil]
++            withCompletionHandler:^(NSError *error) {
++                if (error) dispatch_async(dispatch_get_main_queue(), ^{
++                    [session stopWithError:PairingError(@"jit.pairing.error.notifications")];
++                });
++            }];
++    });
++}
++
++@implementation AmethystPairingService
++
++- (instancetype)init {
++    if ((self = [super init])) {
++        _listener = _connection = -1;
++        _backgroundTask = UIBackgroundTaskInvalid;
++        _hostname = [NSString stringWithFormat:@"Amethyst-%06u", arc4random_uniform(1000000)];
++    }
++    return self;
++}
++
++- (BOOL)isCancelled {
++    @synchronized (self) { return _cancelled; }
++}
++
++- (void)startWithProgress:(void (^)(NSString *, NSString *))progress
++              completion:(void (^)(NSData *, NSError *))completion {
++    NSAssert(NSThread.isMainThread, @"Pairing starts on the main thread");
++    self.progress = progress;
++    self.completion = completion;
++    [UNUserNotificationCenter.currentNotificationCenter requestAuthorizationWithOptions:
++        (UNAuthorizationOptionAlert | UNAuthorizationOptionSound) completionHandler:^(BOOL granted, NSError *error) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (self.isCancelled) { [self finish:nil error:self.terminalError]; return; }
++            if (!granted || error) {
++                [self finish:nil error:PairingError(@"jit.pairing.error.notifications")];
++                return;
++            }
++            NSError *audioError;
++            if (![self startKeepAlive:&audioError]) {
++                [self finish:nil error:PairingError(@"jit.pairing.error.background")];
++                return;
++            }
++            self.backgroundTask = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"Amethyst pairing"
++                expirationHandler:^{
++                    // Background audio owns the longer pairing session. Release
++                    // this finite transition task as soon as the system asks.
++                    [self endBackgroundTask];
++                }];
++            // A pairing session is always bounded, including when Settings is open.
++            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 180 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++                if (!self->_finished) [self stopWithError:PairingError(@"jit.pairing.error.timeout")];
++            });
++            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ [self pair]; });
++        });
++    }];
++}
++
++- (BOOL)startKeepAlive:(NSError **)error {
++    AVAudioSession *session = AVAudioSession.sharedInstance;
++    self.oldCategory = session.category;
++    self.oldMode = session.mode;
++    self.oldOptions = session.categoryOptions;
++    if (![session setCategory:AVAudioSessionCategoryPlayback mode:AVAudioSessionModeDefault
++        options:AVAudioSessionCategoryOptionMixWithOthers error:error] || ![session setActive:YES error:error]) return NO;
++    self.audio = [AVAudioEngine new];
++    self.player = [AVAudioPlayerNode new];
++    [self.audio attachNode:self.player];
++    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:1];
++    [self.audio connect:self.player to:self.audio.mainMixerNode format:format];
++    AVAudioPCMBuffer *silence = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:44100];
++    silence.frameLength = 44100;
++    memset(silence.floatChannelData[0], 0, 44100 * sizeof(float));
++    [self.player scheduleBuffer:silence atTime:nil options:AVAudioPlayerNodeBufferLoops completionHandler:nil];
++    if (![self.audio startAndReturnError:error]) return NO;
++    [self.player play];
++    return YES;
++}
++
++- (void)pair {
++    @autoreleasepool {
++        PairableHostHandle *host = NULL;
++        RpPairingFileHandle *record = NULL;
++        char *serviceID = NULL;
++        uint8_t *txtBytes = NULL, *recordBytes = NULL;
++        uintptr_t txtLength = 0, recordLength = 0;
++        NSError *error = nil;
++        NSData *data = nil;
++        do {
++            error = ConsumeError(pairable_host_prepare(self.hostname.UTF8String, "Mac17,7", false,
++                &host, &serviceID, &txtBytes, &txtLength, NULL));
++            if (error) break;
++            if (!host || !serviceID || !txtBytes || txtLength > 64 * 1024) {
++                error = PairingError(@"jit.pairing.error.handshake"); break;
++            }
++            id txt = [NSPropertyListSerialization propertyListWithData:
++                [NSData dataWithBytes:txtBytes length:txtLength] options:0 format:nil error:&error];
++            if (![txt isKindOfClass:NSDictionary.class]) {
++                error = PairingError(@"jit.pairing.error.handshake"); break;
++            }
++            NSMutableDictionary *records = [NSMutableDictionary new];
++            for (NSString *key in txt) {
++                id value = txt[key];
++                if ([value isKindOfClass:NSString.class]) value = [value dataUsingEncoding:NSUTF8StringEncoding];
++                if ([value isKindOfClass:NSNumber.class]) value = [[value stringValue] dataUsingEncoding:NSUTF8StringEncoding];
++                if ([key isKindOfClass:NSString.class] && [value isKindOfClass:NSData.class]) records[key] = value;
++            }
++            int listener = socket(AF_INET, SOCK_STREAM, 0);
++            @synchronized (self) { _listener = listener; }
++            if (self.isCancelled) break;
++            struct sockaddr_in address = {0};
++            address.sin_len = sizeof(address);
++            address.sin_family = AF_INET;
++            address.sin_addr.s_addr = INADDR_ANY;
++            socklen_t size = sizeof(address);
++            if (listener < 0 || fcntl(listener, F_SETFL, O_NONBLOCK) ||
++                bind(listener, (struct sockaddr *)&address, size) || listen(listener, 1) ||
++                getsockname(listener, (struct sockaddr *)&address, &size)) {
++                error = PairingError(@"jit.pairing.error.network"); break;
++            }
++            NSString *name = [NSString stringWithUTF8String:serviceID];
++            dispatch_sync(dispatch_get_main_queue(), ^{
++                if (self.isCancelled) return;
++                self.service = [[NSNetService alloc] initWithDomain:@"local."
++                    type:@"_remotepairing-pairable-host._tcp." name:name port:ntohs(address.sin_port)];
++                self.service.delegate = self;
++                [self.service setTXTRecordData:[NSNetService dataFromTXTRecordDictionary:records]];
++                [self.service publish];
++            });
++            int connection = -1;
++            while (!self.isCancelled) {
++                // Do not depend on shutdown waking accept on a listening socket.
++                struct pollfd event = {.fd = listener, .events = POLLIN};
++                int ready = poll(&event, 1, 250);
++                if (ready == 0) continue;
++                if (ready < 0) { if (errno == EINTR) continue; break; }
++                if (!(event.revents & POLLIN)) break;
++                connection = accept(listener, NULL, NULL);
++                if (connection < 0) {
++                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
++                    break;
++                }
++                // Darwin may inherit O_NONBLOCK from the listening socket.
++                if (fcntl(connection, F_SETFL, 0)) { close(connection); connection = -1; break; }
++                // Only this phone may pair. A nearby device cannot replace its record.
++                struct sockaddr_in peer = {0}, local = {0};
++                socklen_t peerSize = sizeof(peer), localSize = sizeof(local);
++                BOOL sameDevice = !getpeername(connection, (struct sockaddr *)&peer, &peerSize) &&
++                    !getsockname(connection, (struct sockaddr *)&local, &localSize) &&
++                    peer.sin_family == AF_INET && peer.sin_addr.s_addr == local.sin_addr.s_addr;
++                if (sameDevice) break;
++                close(connection);
++                connection = -1;
++            }
++            @synchronized (self) {
++                _connection = connection;
++                if (_cancelled && connection >= 0) shutdown(connection, SHUT_RDWR);
++            }
++            if (self.isCancelled) break;
++            if (connection < 0) { error = PairingError(@"jit.pairing.error.network"); break; }
++            error = ConsumeError(pairable_host_accept_fd(host, connection, PairingPIN,
++                (__bridge void *)self, NULL, &record));
++            if (error || self.isCancelled) break;
++            if (!record) { error = PairingError(@"jit.pairing.error.handshake"); break; }
++            error = ConsumeError(rp_pairing_file_to_bytes(record, &recordBytes, &recordLength));
++            if (error) break;
++            if (!recordBytes || recordLength == 0 || recordLength > 2 * 1024 * 1024) {
++                error = PairingError(@"jit.pairing.error.handshake"); break;
++            }
++            data = [NSData dataWithBytes:recordBytes length:recordLength];
++        } while (0);
++        @synchronized (self) {
++            if (_connection >= 0) close(_connection);
++            if (_listener >= 0) close(_listener);
++            _connection = _listener = -1;
++        }
++        rp_pairing_file_free(record);
++        pairable_host_free(host);
++        idevice_string_free(serviceID);
++        idevice_data_free(txtBytes, txtLength);
++        idevice_data_free(recordBytes, recordLength);
++        dispatch_async(dispatch_get_main_queue(), ^{ [self finish:data error:error]; });
++    }
++}
++
++- (void)netServiceDidPublish:(NSNetService *)sender {
++    if (!_finished && !self.isCancelled && self.progress) self.progress(@"waiting", self.hostname);
++}
++
++- (void)netService:(NSNetService *)sender didNotPublish:(NSDictionary<NSString *, NSNumber *> *)error {
++    [self stopWithError:PairingError(@"jit.pairing.error.network")];
++}
++
++- (void)stopWithError:(NSError *)error {
++    @synchronized (self) {
++        if (_finished || _cancelled) return;
++        _cancelled = YES;
++        self.terminalError = error;
++        // The worker owns each descriptor and closes it only after its FFI call
++        // returns. shutdown also interrupts the descriptor duplicated by idevice.
++        if (_listener >= 0) shutdown(_listener, SHUT_RDWR);
++        if (_connection >= 0) shutdown(_connection, SHUT_RDWR);
++    }
++    [self.service stop];
++    [self.player stop];
++    [self.audio stop];
++}
++
++- (void)cancel {
++    [self stopWithError:[NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]];
++}
++
++- (void)endBackgroundTask {
++    if (self.backgroundTask == UIBackgroundTaskInvalid) return;
++    UIBackgroundTaskIdentifier task = self.backgroundTask;
++    self.backgroundTask = UIBackgroundTaskInvalid;
++    [UIApplication.sharedApplication endBackgroundTask:task];
++}
++
++- (void)finish:(NSData *)data error:(NSError *)error {
++    if (_finished) return;
++    _finished = YES;
++    if (self.isCancelled) { data = nil; error = self.terminalError; }
++    if (!data && !error) error = PairingError(@"jit.pairing.error.handshake");
++    self.service.delegate = nil;
++    [self.service stop];
++    self.service = nil;
++    [self.player stop];
++    [self.audio stop];
++    if (self.oldCategory) {
++        [AVAudioSession.sharedInstance setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
++        [AVAudioSession.sharedInstance setCategory:self.oldCategory mode:self.oldMode options:self.oldOptions error:nil];
++    }
++    self.player = nil;
++    self.audio = nil;
++    [self endBackgroundTask];
++    UNUserNotificationCenter *notifications = UNUserNotificationCenter.currentNotificationCenter;
++    [notifications removePendingNotificationRequestsWithIdentifiers:@[PINNotification]];
++    [notifications removeDeliveredNotificationsWithIdentifiers:@[PINNotification]];
++    void (^completion)(NSData *, NSError *) = self.completion;
++    self.completion = nil;
++    self.progress = nil;
++    if (completion) completion(data, error);
++}
++@end
+diff --git a/Makefile b/Makefile
+index d50fe9c582..3e0a7da93b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -110,6 +110,15 @@ AME_JRE17_DIR       ?= $(SOURCEDIR)/depends/java-17-openjdk
+ AME_JRE21_DIR       ?= $(SOURCEDIR)/depends/java-21-openjdk
+ AME_JRE25_DIR       ?= $(SOURCEDIR)/depends/java-25-openjdk
+ 
++# The optional helper keeps the host compatible with iOS 14. It requires the
++# macOS Swift toolchain; StikJIT's release framework recommends Xcode 27.1+.
++BUILTIN_STIKJIT ?= $(if $(and $(filter Darwin,$(DETECTPLAT)),$(filter 0,$(IOS)),$(filter 2,$(PLATFORM))),1,0)
++ifeq ($(BUILTIN_STIKJIT),1)
++ifneq ($(DETECTPLAT)-$(IOS)-$(PLATFORM),Darwin-0-2)
++$(error BUILTIN_STIKJIT=1 requires building the iOS device target on macOS)
++endif
++endif
++
+ # Function to use later for checking dependencies
+ METHOD_DEPCHECK   = $(shell $(1) >/dev/null 2>&1 && echo 1)
+ 
+@@ -240,6 +249,7 @@ help:
+ 	echo '    make all                            Builds the entire app'
+ 	echo '    make native                         Builds the native app'
+ 	echo '    make java                           Builds the Java app'
++	echo '    make stikjit                        Builds the optional built-in JIT helper'
+ 	echo '    make jre                            Downloads/unpacks the iOS JREs'
+ 	echo '    make assets                         Compiles Assets.xcassets'
+ 	echo '    make payload                        Makes Payload/AngelAuraAmethyst.app'
+@@ -339,7 +349,13 @@ assets:
+ 	fi
+ 	echo '[Amethyst v$(VERSION)] assets - end'
+ 
+-payload: native dep_mg java jre assets
++stikjit: native
++ifeq ($(BUILTIN_STIKJIT),1)
++	bash $(SOURCEDIR)/scripts/build-stikjit-helper.sh build $(SOURCEDIR) $(WORKINGDIR) "$(SDKPATH)" $(CMAKE_BUILD_TYPE)
++	bash $(SOURCEDIR)/scripts/build-ondevice-pairing.sh build $(SOURCEDIR) $(WORKINGDIR) "$(SDKPATH)" $(CMAKE_BUILD_TYPE)
++endif
++
++payload: native dep_mg java jre assets stikjit
+ 	echo '[Amethyst v$(VERSION)] payload - start'
+ 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/AngelAuraAmethyst.app/libs)
+ 	$(call METHOD_DIRCHECK,$(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo)
+@@ -347,6 +363,12 @@ payload: native dep_mg java jre assets
+ 	cp -R $(SOURCEDIR)/Natives/resources/en.lproj/LaunchScreen.storyboardc $(WORKINGDIR)/AngelAuraAmethyst.app/Base.lproj/ || exit 1
+ 	cp -R $(SOURCEDIR)/Natives/resources/* $(WORKINGDIR)/AngelAuraAmethyst.app/ || exit 1
+ 	cp $(WORKINGDIR)/*.dylib $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/ || exit 1
++ifeq ($(BUILTIN_STIKJIT),1)
++	bash $(SOURCEDIR)/scripts/build-stikjit-helper.sh embed $(SOURCEDIR) $(WORKINGDIR)
++	bash $(SOURCEDIR)/scripts/build-ondevice-pairing.sh embed $(SOURCEDIR) $(WORKINGDIR)
++else
++	rm -rf $(WORKINGDIR)/AngelAuraAmethyst.app/PlugIns/AmethystJITHelper.appex $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/StikJIT.framework $(WORKINGDIR)/AngelAuraAmethyst.app/Frameworks/AmethystPairing.framework
++endif
+ 	cp -R $(SOURCEDIR)/JavaApp/libs/others/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
+ 	cp $(SOURCEDIR)/JavaApp/build/*.jar $(WORKINGDIR)/AngelAuraAmethyst.app/libs/ || exit 1
+ 	cp -R $(SOURCEDIR)/JavaApp/libs/caciocavallo/* $(WORKINGDIR)/AngelAuraAmethyst.app/libs_caciocavallo || exit 1
+@@ -435,4 +457,4 @@ clean:
+ 
+ 		
+ 
+-.PHONY: all clean check native java jre package dsym deploy help
++.PHONY: all clean check native java jre package dsym deploy help stikjit
+diff --git a/Natives/CMakeLists.txt b/Natives/CMakeLists.txt
+index 08004e65b9..c787d77060 100644
+--- a/Natives/CMakeLists.txt
++++ b/Natives/CMakeLists.txt
+@@ -99,6 +99,7 @@ add_executable(AngelAuraAmethyst
+   main.m
+   main_hook.m
+   JavaLauncher.m
++  jit/BuiltinJIT.m
+   external/fishhook/fishhook.c
+   UIKit+hook.m
+ 
+@@ -152,6 +153,7 @@ add_executable(AngelAuraAmethyst
+   LauncherPrefContCfgViewController.m
+   LauncherPrefGameDirViewController.m
+   LauncherPrefManageJREViewController.m
++  LauncherPrefJITViewController.m
+   LauncherProfileEditorViewController.m
+   LauncherProfilesViewController.m
+   LauncherSplitViewController.m
+@@ -197,6 +199,7 @@ target_link_libraries(AngelAuraAmethyst
+   "-framework GameController"
+   "-framework IOKit"
+   "-framework QuartzCore"
++  "-framework Security"
+   "-framework UIKit"
+   "-framework UniformTypeIdentifiers"
+   "-framework UnzipKit"
+diff --git a/Natives/Info.plist b/Natives/Info.plist
+index abd83a593c..4e9aec8b53 100644
+--- a/Natives/Info.plist
++++ b/Natives/Info.plist
+@@ -116,6 +116,8 @@
+ 		<string>filza</string>
+ 		<string>santander</string>
+ 		<string>shareddocuments</string>
++		<string>stikdebug</string>
++		<string>stikjit</string>
+ 	</array>
+ 	<key>LSRequiresIPhoneOS</key>
+ 	<true/>
+@@ -126,9 +128,11 @@
+ 	<key>NSBonjourServices</key>
+ 	<array>
+ 		<string>_altserver._tcp</string>
++		<string>_remotepairing._tcp</string>
++		<string>_remotepairing-pairable-host._tcp</string>
+ 	</array>
+ 	<key>NSLocalNetworkUsageDescription</key>
+-	<string>Angel Aura Amethyst uses the local network to find and communicate with AltServer and LAN servers.</string>
++	<string>Angel Aura Amethyst uses the local network for JIT device discovery, AltServer, and LAN servers.</string>
+ 	<key>NSMicrophoneUsageDescription</key>
+ 	<string>Angel Aura Amethyst uses the microphone to enable support for voice chat mods.</string>
+ 	<key>UIApplicationSceneManifest</key>
+@@ -162,6 +166,7 @@
+ 	<key>UIBackgroundModes</key>
+ 	<array>
+ 		<string>fetch</string>
++		<string>audio</string>
+ 	</array>
+ 	<key>UIDeviceFamily</key>
+ 	<array>
+diff --git a/Natives/LauncherMenuViewController.m b/Natives/LauncherMenuViewController.m
+index e82c1afa20..306139ffd7 100644
+--- a/Natives/LauncherMenuViewController.m
++++ b/Natives/LauncherMenuViewController.m
+@@ -142,6 +142,8 @@ - (void)viewDidLoad {
+             [self displayProgress:nil];
+         } else if (@available(iOS 17.0, *)) {
+             // enabling JIT for 17.0+ is done when we actually launch the game
++            [self displayProgress:localize(@"login.jit.on_launch", nil)];
++            [self displayProgress:nil];
+         } else {
+             [self enableJITWithAltKit];
+         }
+diff --git a/Natives/LauncherNavigationController.m b/Natives/LauncherNavigationController.m
+index eee30d99c2..362ffcdcca 100644
+--- a/Natives/LauncherNavigationController.m
++++ b/Natives/LauncherNavigationController.m
+@@ -17,6 +17,7 @@
+ #import "UIKit+hook.h"
+ #import "ios_uikit_bridge.h"
+ #import "utils.h"
++#import "jit/BuiltinJIT.h"
+ 
+ #import <objc/runtime.h>
+ #include <sys/time.h>
+@@ -425,13 +426,21 @@ - (void)receiveNotification:(NSNotification *)notification {
+ - (void)invokeAfterJITEnabled:(void(^)(void))handler {
+     localVersionList = remoteVersionList = nil;
+     BOOL hasTrollStoreJIT = getEntitlementValue(@"jb.pmap_cs.custom_trust");
+-    BOOL isLiveContainer = getenv("LC_HOME_PATH") != NULL;
+ 
+     if (isJITEnabled(false)) {
+         [ALTServerManager.sharedManager stopDiscovering];
+         handler();
+         return;
+-    } else if (hasTrollStoreJIT) {
++    }
++
++    NSString *method = getPrefObject(@"jit.method");
++    if ([method isEqualToString:@"builtin"]) {
++        [self invokeBuiltinJIT:handler];
++        return;
++    }
++
++    BOOL waitOnly = [method isEqualToString:@"wait"];
++    if (!waitOnly && hasTrollStoreJIT) {
+         NSURL *jitURL = [NSURL URLWithString:[NSString stringWithFormat:@"apple-magnifier://enable-jit?bundle-id=%@", NSBundle.mainBundle.bundleIdentifier]];
+         [UIApplication.sharedApplication openURL:jitURL options:@{} completionHandler:nil];
+         // Do not return, wait for TrollStore to enable JIT and jump back
+@@ -439,16 +448,25 @@ - (void)invokeAfterJITEnabled:(void(^)(void))handler {
+         NSLog(@"Debug option skipped waiting for JIT. Java might not work.");
+         handler();
+         return;
+-    } else if (@available(iOS 17.4, *)) {
+-        NSString *scriptDataString = @"";
+-        if(DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM)) {
+-            NSData *scriptData = [NSData dataWithContentsOfFile:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"UniversalJIT26.js"]];
+-            scriptDataString = [@"&script-data=" stringByAppendingString:[scriptData base64EncodedStringWithOptions:0]];
++    } else if (!waitOnly) {
++        if (@available(iOS 17.4, *)) {
++            NSURLComponents *request = [NSURLComponents new];
++            request.scheme = [UIApplication.sharedApplication canOpenURL:[NSURL URLWithString:@"stikdebug://"]] ? @"stikdebug" : @"stikjit";
++            request.host = @"enable-jit";
++            NSMutableArray *query = [@[
++                [NSURLQueryItem queryItemWithName:@"bundle-id" value:NSBundle.mainBundle.bundleIdentifier],
++                [NSURLQueryItem queryItemWithName:@"pid" value:@(getpid()).stringValue]
++            ] mutableCopy];
++            if (DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM)) {
++                NSData *scriptData = [NSData dataWithContentsOfFile:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"UniversalJIT26.js"]];
++                [query addObject:[NSURLQueryItem queryItemWithName:@"script-data" value:[scriptData base64EncodedStringWithOptions:0]]];
++            }
++            request.queryItems = query;
++            [UIApplication.sharedApplication openURL:request.URL options:@{} completionHandler:nil];
++        } else {
++            // Compatibility with the existing SideStore activation flow.
++            [UIApplication.sharedApplication openURL:[NSURL URLWithString:[NSString stringWithFormat:@"sidestore://sidejit-enable?pid=%d", getpid()]] options:@{} completionHandler:nil];
+         }
+-        [UIApplication.sharedApplication openURL:[NSURL URLWithString:[NSString stringWithFormat:@"stikjit://enable-jit?bundle-id=%@&pid=%d%@", NSBundle.mainBundle.bundleIdentifier, getpid(), scriptDataString]] options:@{} completionHandler:nil];
+-    } else {
+-        // Assuming 16.7-17.3.1. SideStore still lacks this URL scheme at the time of writing, so it only jumps to SideStore.
+-        [UIApplication.sharedApplication openURL:[NSURL URLWithString:[NSString stringWithFormat:@"sidestore://sidejit-enable?pid=%d", getpid()]] options:@{} completionHandler:nil];
+     }
+ 
+     self.progressText.text = localize(@"launcher.wait_jit.title", nil);
+@@ -456,23 +474,59 @@ - (void)invokeAfterJITEnabled:(void(^)(void))handler {
+     UIAlertController* alert = [UIAlertController alertControllerWithTitle:localize(@"launcher.wait_jit.title", nil)
+         message:hasTrollStoreJIT ? localize(@"launcher.wait_jit_trollstore.message", nil) : localize(@"launcher.wait_jit.message", nil)
+         preferredStyle:UIAlertControllerStyleAlert];
+-/* TODO:
+-    UIAlertAction *cancel = [UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^{
+-        
++    __block NSTimer *timer;
++    UIAlertAction *cancel = [UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
++        [timer invalidate];
++        timer = nil;
++        [self setInteractionEnabled:YES forDownloading:YES];
+     }];
+     [alert addAction:cancel];
+-*/
+     [self presentViewController:alert animated:YES completion:nil];
+ 
+-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+-        while (!isJITEnabled(false)) {
+-            // Perform check for every 200ms
+-            usleep(1000*200);
+-        }
+-        dispatch_async(dispatch_get_main_queue(), ^{
++    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:600];
++    timer = [NSTimer scheduledTimerWithTimeInterval:0.2 repeats:YES block:^(NSTimer *poll) {
++        if (isJITEnabled(false)) {
++            [poll invalidate];
++            timer = nil;
+             [alert dismissViewControllerAnimated:YES completion:handler];
+-        });
+-    });
++        } else if (deadline.timeIntervalSinceNow <= 0) {
++            [poll invalidate];
++            timer = nil;
++            [alert dismissViewControllerAnimated:YES completion:^{
++                [self setInteractionEnabled:YES forDownloading:YES];
++                showDialog(localize(@"Error", nil), localize(@"jit.error.timeout", nil));
++            }];
++        }
++    }];
++}
++
++- (void)invokeBuiltinJIT:(void(^)(void))handler {
++    self.progressText.text = localize(@"launcher.wait_jit.title", nil);
++    UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"jit.method.builtin", nil)
++        message:localize(@"jit.status.working", nil) preferredStyle:UIAlertControllerStyleAlert];
++    [alert addAction:[UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
++        [BuiltinJIT.shared cancelPendingEnable];
++    }]];
++    [self presentViewController:alert animated:YES completion:^{
++        [BuiltinJIT.shared enableWithReadyHandler:^(NSError *error) {
++            if ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError) {
++                // UIAlertController dismisses itself for the Cancel action.
++                [self setInteractionEnabled:YES forDownloading:YES];
++                return;
++            }
++            void (^finished)(void) = ^{
++                if (error) {
++                    [self setInteractionEnabled:YES forDownloading:YES];
++                    showDialog(localize(@"Error", nil), error.localizedDescription);
++                } else {
++                    [ALTServerManager.sharedManager stopDiscovering];
++                    handler();
++                }
++            };
++            if (alert.presentingViewController) [alert dismissViewControllerAnimated:YES completion:finished];
++            else finished();
++        }];
++    }];
+ }
+ 
+ #pragma mark - UIPopoverPresentationControllerDelegate
+diff --git a/Natives/LauncherPrefJITViewController.h b/Natives/LauncherPrefJITViewController.h
+new file mode 100644
+index 0000000000..b491c52039
+--- /dev/null
++++ b/Natives/LauncherPrefJITViewController.h
+@@ -0,0 +1,4 @@
++#import <UIKit/UIKit.h>
++
++@interface LauncherPrefJITViewController : UITableViewController <UIDocumentPickerDelegate>
++@end
+diff --git a/Natives/LauncherPrefJITViewController.m b/Natives/LauncherPrefJITViewController.m
+new file mode 100644
+index 0000000000..bb9c3f6a3b
+--- /dev/null
++++ b/Natives/LauncherPrefJITViewController.m
+@@ -0,0 +1,156 @@
++#import "LauncherPrefJITViewController.h"
++#import "LauncherPreferences.h"
++#import "jit/BuiltinJIT.h"
++#import "ios_uikit_bridge.h"
++#import "utils.h"
++#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
++
++@implementation LauncherPrefJITViewController
++
++- (void)viewDidLoad {
++    [super viewDidLoad];
++    self.title = localize(@"preference.title.jit_setup", nil);
++    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
++    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(updateStatus:) name:BuiltinJITStatusDidChangeNotification object:nil];
++}
++
++- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
++
++- (void)updateStatus:(NSNotification *)notification { [self.tableView reloadData]; }
++
++- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
++
++- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
++    return section == 0 ? 3 : 8;
++}
++
++- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
++    return localize(section == 0 ? @"jit.method.title" : @"jit.method.builtin", nil);
++}
++
++- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
++    if (section == 0) return [NSString stringWithFormat:@"%@\n\n%@",
++        localize(@"jit.settings.autosave", nil), localize(@"jit.method.detail", nil)];
++    NSString *reason = BuiltinJIT.unavailableReason;
++    return reason ?: localize(@"jit.setup.instructions", nil);
++}
++
++- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
++    UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
++    cell.textLabel.numberOfLines = cell.detailTextLabel.numberOfLines = 0;
++    BuiltinJIT *jit = BuiltinJIT.shared;
++    BOOL available = BuiltinJIT.unavailableReason == nil;
++    if (indexPath.section == 0) {
++        NSString *method = @[@"external", @"builtin", @"wait"][indexPath.row];
++        cell.textLabel.text = localize([@"jit.method." stringByAppendingString:method], nil);
++        cell.accessoryType = [getPrefObject(@"jit.method") isEqual:method] ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
++        cell.userInteractionEnabled = !jit.busy && (indexPath.row != 1 || available);
++    } else {
++        NSArray *titles = @[@"jit.status.title", jit.pairing ? @"jit.pairing.local.cancel" : @"jit.pairing.local", @"jit.pairing.import", @"jit.prepare", @"jit.txm.title", @"jit.force_script", @"jit.reset_ddi", @"jit.pairing.remove"];
++        cell.textLabel.text = localize(titles[indexPath.row], nil);
++        cell.userInteractionEnabled = available && !jit.busy;
++        switch (indexPath.row) {
++            case 0:
++                cell.detailTextLabel.text = jit.status;
++                cell.selectionStyle = UITableViewCellSelectionStyleNone;
++                cell.userInteractionEnabled = NO;
++                break;
++            case 1:
++                cell.detailTextLabel.text = jit.pairing ? localize(@"jit.pairing.local.cancel_detail", nil) :
++                    (BuiltinJIT.onDevicePairingUnavailableReason ?: localize(@"jit.pairing.local.detail", nil));
++                cell.userInteractionEnabled = jit.pairing || (!jit.busy && BuiltinJIT.onDevicePairingUnavailableReason == nil);
++                break;
++            case 2:
++                cell.detailTextLabel.text = jit.pairingFileName ?: localize(@"jit.pairing.missing", nil);
++                cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
++                break;
++            case 3:
++                cell.userInteractionEnabled &= jit.hasPairingFile;
++                break;
++            case 4:
++                cell.detailTextLabel.text = localize(jit.txmPresent ? (jit.txmPresent.boolValue ? @"jit.txm.present" : @"jit.txm.absent") : @"jit.txm.unknown", nil);
++                cell.selectionStyle = UITableViewCellSelectionStyleNone;
++                cell.userInteractionEnabled = NO;
++                break;
++            case 5: {
++                UISwitch *toggle = [UISwitch new];
++                toggle.on = getPrefBool(@"jit.force_script");
++                toggle.enabled = cell.userInteractionEnabled;
++                [toggle addTarget:self action:@selector(changeForceScript:) forControlEvents:UIControlEventValueChanged];
++                cell.accessoryView = toggle;
++                cell.detailTextLabel.text = localize(@"jit.force_script.detail", nil);
++                cell.selectionStyle = UITableViewCellSelectionStyleNone;
++                break;
++            }
++            case 7:
++                cell.textLabel.textColor = UIColor.systemRedColor;
++                cell.userInteractionEnabled &= jit.hasPairingFile;
++                break;
++        }
++    }
++    // Status rows remain legible while an operation is running.
++    cell.textLabel.enabled = cell.userInteractionEnabled || (indexPath.section == 1 && (indexPath.row == 0 || indexPath.row == 4));
++    return cell;
++}
++
++- (void)changeForceScript:(UISwitch *)sender { setPrefBool(@"jit.force_script", sender.on); }
++
++- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
++    [tableView deselectRowAtIndexPath:indexPath animated:YES];
++    if (indexPath.section == 0) {
++        setPrefObject(@"jit.method", @[@"external", @"builtin", @"wait"][indexPath.row]);
++        [tableView reloadData];
++        return;
++    }
++    __weak LauncherPrefJITViewController *weakSelf = self;
++    void (^completion)(NSError *) = ^(NSError *error) {
++        [weakSelf.tableView reloadData];
++        if (error && !([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError)) {
++            showDialog(localize(@"Error", nil), error.localizedDescription);
++        }
++    };
++    switch (indexPath.row) {
++        case 1: {
++            if (BuiltinJIT.shared.pairing) { [BuiltinJIT.shared cancelOnDevicePairing]; break; }
++            UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"jit.pairing.local", nil)
++                message:localize(@"jit.pairing.local.instructions", nil) preferredStyle:UIAlertControllerStyleAlert];
++            [alert addAction:[UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
++            [alert addAction:[UIAlertAction actionWithTitle:localize(@"jit.pairing.local.start", nil) style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
++                [BuiltinJIT.shared startOnDevicePairingWithCompletion:completion];
++            }]];
++            [self presentViewController:alert animated:YES completion:nil];
++            break;
++        }
++        case 2: {
++            UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
++            picker.delegate = self;
++            picker.allowsMultipleSelection = NO;
++            [self presentViewController:picker animated:YES completion:nil];
++            break;
++        }
++        case 3: [BuiltinJIT.shared prepareWithCompletion:completion]; break;
++        case 6: [BuiltinJIT.shared resetDDIWithCompletion:completion]; break;
++        case 7: {
++            UIAlertController *alert = [UIAlertController alertControllerWithTitle:localize(@"jit.pairing.remove", nil) message:localize(@"jit.pairing.remove_confirm", nil) preferredStyle:UIAlertControllerStyleAlert];
++            [alert addAction:[UIAlertAction actionWithTitle:localize(@"Cancel", nil) style:UIAlertActionStyleCancel handler:nil]];
++            [alert addAction:[UIAlertAction actionWithTitle:localize(@"jit.pairing.remove", nil) style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
++                NSError *error;
++                [BuiltinJIT.shared removePairingFile:&error];
++                completion(error);
++            }]];
++            [self presentViewController:alert animated:YES completion:nil];
++            break;
++        }
++    }
++}
++
++- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
++    if (!urls.count) return;
++    NSError *error;
++    if (![BuiltinJIT.shared importPairingFile:urls.firstObject error:&error]) {
++        showDialog(localize(@"Error", nil), error.localizedDescription);
++    }
++    [self.tableView reloadData];
++}
++
++@end
+diff --git a/Natives/LauncherPreferencesViewController.m b/Natives/LauncherPreferencesViewController.m
+index d7f764a8f5..21793ede63 100644
+--- a/Natives/LauncherPreferencesViewController.m
++++ b/Natives/LauncherPreferencesViewController.m
+@@ -8,6 +8,7 @@
+ #import "LauncherPreferencesViewController.h"
+ #import "LauncherPrefContCfgViewController.h"
+ #import "LauncherPrefManageJREViewController.h"
++#import "LauncherPrefJITViewController.h"
+ #import "UIKit+hook.h"
+ 
+ #import "config.h"
+@@ -56,6 +57,13 @@ - (void)viewDidLoad
+         @[
+             // General settings
+             @{@"icon": @"cube"},
++            @{@"key": @"jit_setup",
++              @"icon": @"bolt",
++              @"type": self.typeChildPane,
++              @"canDismissWithSwipe": @YES,
++              @"enableCondition": whenNotInGame,
++              @"class": LauncherPrefJITViewController.class
++            },
+             @{@"key": @"check_sha",
+               @"hasDetail": @YES,
+               @"icon": @"lock.shield",
+diff --git a/Natives/PLPreferences.m b/Natives/PLPreferences.m
+index 872a280e67..d32eb17451 100644
+--- a/Natives/PLPreferences.m
++++ b/Natives/PLPreferences.m
+@@ -74,11 +74,16 @@ + (id)defaultPrefForGlobal:(BOOL)global {
+         NSDictionary *general = @{
+             @"game_directory": @"default",
+             @"hidden_sidebar": @(realUIIdiom == UIUserInterfaceIdiomPhone),
+-            @"appicon": @"AppIcon-Light"
++            @"appicon": @"AppIcon-Light",
++            @"jit_setup": @""
+         };
+         [defaults[@"general"] addEntriesFromDictionary:general];
+ 
+         defaults[@"java"][@"manage_runtime"] = @""; // stub
++        defaults[@"jit"] = @{
++            @"method": @"external",
++            @"force_script": @NO
++        }.mutableCopy;
+         defaults[@"debug"] = @{
+             @"debug_always_attached_jit": @NO,
+             @"debug_skip_wait_jit": @NO,
+diff --git a/Natives/jit/BuiltinJIT.h b/Natives/jit/BuiltinJIT.h
+new file mode 100644
+index 0000000000..e52d4984ca
+--- /dev/null
++++ b/Natives/jit/BuiltinJIT.h
+@@ -0,0 +1,30 @@
++#import <Foundation/Foundation.h>
++
++NS_ASSUME_NONNULL_BEGIN
++
++extern NSNotificationName const BuiltinJITStatusDidChangeNotification;
++
++@interface BuiltinJIT : NSObject
++@property(class, nonatomic, readonly) BuiltinJIT *shared;
++@property(nonatomic, readonly) BOOL busy;
++@property(nonatomic, readonly) BOOL pairing;
++@property(nonatomic, readonly) BOOL hasPairingFile;
++@property(nonatomic, readonly, nullable) NSString *pairingFileName;
++@property(nonatomic, readonly) NSString *status;
++@property(nonatomic, readonly, nullable) NSNumber *txmPresent;
++
+++ (nullable NSString *)unavailableReason;
+++ (nullable NSString *)onDevicePairingUnavailableReason;
++- (void)startOnDevicePairingWithCompletion:(void (^)(NSError * _Nullable error))completion;
++- (void)cancelOnDevicePairing;
++- (BOOL)importPairingFile:(NSURL *)url error:(NSError **)error;
++- (BOOL)removePairingFile:(NSError **)error;
++- (void)prepareWithCompletion:(void (^)(NSError * _Nullable error))completion;
++- (void)resetDDIWithCompletion:(void (^)(NSError * _Nullable error))completion;
++// The ready callback runs when the host can start its existing JIT protocol.
++// Keep the extension request alive until that protocol's script detaches.
++- (void)enableWithReadyHandler:(void (^)(NSError * _Nullable error))handler;
++- (void)cancelPendingEnable;
++@end
++
++NS_ASSUME_NONNULL_END
+diff --git a/Natives/jit/BuiltinJIT.m b/Natives/jit/BuiltinJIT.m
+new file mode 100644
+index 0000000000..72ecc96975
+--- /dev/null
++++ b/Natives/jit/BuiltinJIT.m
+@@ -0,0 +1,358 @@
++#import "BuiltinJIT.h"
++#import "LauncherPreferences.h"
++#import "utils.h"
++#import "../../JITPairing/AmethystPairing.h"
++#import <Security/Security.h>
++#import <TargetConditionals.h>
++#include <dlfcn.h>
++
++NSNotificationName const BuiltinJITStatusDidChangeNotification = @"BuiltinJITStatusDidChange";
++static NSString *const RequestKey = @"amethyst-jit-request";
++static NSString *const ResponseKey = @"amethyst-jit-response";
++
++// NSExtension is SPI. The helper uses a classic extension point so sideloaders
++// can rewrite its bundle identifier together with the containing application.
++@interface NSObject (AmethystJITExtension)
+++ (id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
++- (void)setRequestCompletionBlock:(void (^)(NSUUID *, NSArray *))block;
++- (void)setRequestCancellationBlock:(void (^)(NSUUID *, NSError *))block;
++- (void)setRequestInterruptionBlock:(void (^)(NSUUID *))block;
++- (void)beginExtensionRequestWithInputItems:(NSArray *)items completion:(void (^)(NSUUID *))completion;
++- (void)cancelExtensionRequestWithIdentifier:(NSUUID *)identifier;
++@end
++
++@interface BuiltinJIT ()
++@property(nonatomic) BOOL busy, pairing, enabling, deliveredReady;
++@property(nonatomic) id<AmethystPairingSession> pairingSession;
++@property(nonatomic, copy) NSString *status, *operation;
++@property(nonatomic, strong) NSNumber *txmPresent;
++@property(nonatomic, strong) id helper;
++@property(nonatomic, strong) NSUUID *requestIdentifier, *generation;
++@property(nonatomic, strong) dispatch_source_t readinessTimer;
++@property(nonatomic, copy) void (^completion)(NSError *);
++@end
++
++@implementation BuiltinJIT
++
+++ (instancetype)shared {
++    static BuiltinJIT *manager;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ manager = [BuiltinJIT new]; });
++    return manager;
++}
++
+++ (NSURL *)helperURL {
++    return [NSBundle.mainBundle.builtInPlugInsURL URLByAppendingPathComponent:@"AmethystJITHelper.appex"];
++}
++
+++ (NSString *)unavailableReason {
++#if TARGET_OS_SIMULATOR || TARGET_OS_MACCATALYST || TARGET_OS_TV
++    return localize(@"jit.error.device", nil);
++#else
++    if (@available(iOS 17.4, *)) {
++        if (getenv("LC_HOME_PATH")) return localize(@"jit.error.livecontainer", nil);
++        if (![NSBundle bundleWithURL:self.helperURL].bundleIdentifier.length) {
++            return localize(@"jit.error.helper", nil);
++        }
++        return nil;
++    }
++    return localize(@"jit.error.os", nil);
++#endif
++}
++
++- (NSString *)status {
++    return _status ?: localize(@"jit.status.idle", nil);
++}
++
++- (void)publishStatus:(NSString *)status {
++    self.status = status;
++    [NSNotificationCenter.defaultCenter postNotificationName:BuiltinJITStatusDidChangeNotification object:self];
++}
++
++- (NSMutableDictionary *)pairingQuery {
++    return [@{(__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
++        (__bridge id)kSecAttrService: [NSBundle.mainBundle.bundleIdentifier stringByAppendingString:@".StikJIT"],
++        (__bridge id)kSecAttrAccount: @"pairingFile"} mutableCopy];
++}
++
++- (NSData *)pairingData {
++    NSMutableDictionary *query = self.pairingQuery;
++    query[(__bridge id)kSecReturnData] = @YES;
++    CFTypeRef result = NULL;
++    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
++    return status == errSecSuccess ? CFBridgingRelease(result) : nil;
++}
++
++- (NSString *)pairingFileName {
++    NSMutableDictionary *query = self.pairingQuery;
++    query[(__bridge id)kSecReturnAttributes] = @YES;
++    CFTypeRef result = NULL;
++    if (SecItemCopyMatching((__bridge CFDictionaryRef)query, &result) != errSecSuccess) return nil;
++    NSDictionary *attributes = CFBridgingRelease(result);
++    return attributes[(__bridge id)kSecAttrLabel] ?: @"pairingFile.plist";
++}
++
++- (BOOL)hasPairingFile { return self.pairingFileName != nil; }
++
++static NSError *JITError(NSString *message) {
++    return [NSError errorWithDomain:@"AmethystStikJIT" code:1 userInfo:@{NSLocalizedDescriptionKey: message}];
++}
++
++- (BOOL)importPairingFile:(NSURL *)url error:(NSError **)error {
++    if (self.busy) { if (error) *error = JITError(localize(@"jit.error.busy", nil)); return NO; }
++    BOOL scoped = [url startAccessingSecurityScopedResource];
++    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:error];
++    if (scoped) [url stopAccessingSecurityScopedResource];
++    if (!data) return NO;
++    return [self storePairingData:data name:url.lastPathComponent error:error];
++}
++
++- (BOOL)storePairingData:(NSData *)data name:(NSString *)name error:(NSError **)error {
++    id plist = data.length <= 2 * 1024 * 1024 ? [NSPropertyListSerialization propertyListWithData:data options:0 format:nil error:nil] : nil;
++    NSDictionary *record = [plist isKindOfClass:NSDictionary.class] ? plist : nil;
++    if (![record[@"public_key"] isKindOfClass:NSData.class] || [record[@"public_key"] length] != 32 ||
++        ![record[@"private_key"] isKindOfClass:NSData.class] || [record[@"private_key"] length] != 32 ||
++        ![record[@"identifier"] isKindOfClass:NSString.class] || ![record[@"identifier"] length]) {
++        if (error) *error = JITError(localize(@"jit.error.pairing_format", nil));
++        return NO;
++    }
++    NSDictionary *values = @{(__bridge id)kSecValueData: data,
++        (__bridge id)kSecAttrLabel: name,
++        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleWhenUnlockedThisDeviceOnly};
++    NSMutableDictionary *query = self.pairingQuery;
++    OSStatus status = SecItemUpdate((__bridge CFDictionaryRef)query, (__bridge CFDictionaryRef)values);
++    if (status == errSecItemNotFound) {
++        [query addEntriesFromDictionary:values];
++        status = SecItemAdd((__bridge CFDictionaryRef)query, NULL);
++    }
++    if (status != errSecSuccess) {
++        if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
++        return NO;
++    }
++    self.txmPresent = nil;
++    [self publishStatus:localize(@"jit.status.imported", nil)];
++    return YES;
++}
++
+++ (NSString *)onDevicePairingUnavailableReason {
++    NSString *reason = self.unavailableReason;
++    if (reason) return reason;
++    if (@available(iOS 27.0, *)) {
++        NSString *path = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"AmethystPairing.framework/AmethystPairing"];
++        if ([NSFileManager.defaultManager fileExistsAtPath:path]) return nil;
++        return localize(@"jit.pairing.error.framework", nil);
++    }
++    return localize(@"jit.pairing.error.os", nil);
++}
++
++- (void)startOnDevicePairingWithCompletion:(void (^)(NSError *))completion {
++    NSAssert(NSThread.isMainThread, @"Pairing starts on the main thread");
++    NSString *reason = self.class.onDevicePairingUnavailableReason;
++    if (!reason && self.busy) reason = localize(@"jit.error.busy", nil);
++    if (reason) { completion(JITError(reason)); return; }
++    NSString *path = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"AmethystPairing.framework/AmethystPairing"];
++    if (!dlopen(path.UTF8String, RTLD_NOW | RTLD_LOCAL)) {
++        completion(JITError(localize(@"jit.pairing.error.framework", nil)));
++        return;
++    }
++    Class service = NSClassFromString(@"AmethystPairingService");
++    id<AmethystPairingSession> session = [service new];
++    if (![session respondsToSelector:@selector(startWithProgress:completion:)] ||
++        ![session respondsToSelector:@selector(cancel)]) {
++        completion(JITError(localize(@"jit.pairing.error.framework", nil)));
++        return;
++    }
++    self.busy = self.pairing = YES;
++    self.pairingSession = session;
++    [self publishStatus:localize(@"jit.pairing.starting", nil)];
++    __weak BuiltinJIT *weakSelf = self;
++    [session startWithProgress:^(NSString *stage, NSString *value) {
++        NSString *key = [stage isEqualToString:@"pin"] ? @"jit.pairing.pin.status" : @"jit.pairing.waiting";
++        [weakSelf publishStatus:[NSString stringWithFormat:localize(key, nil), value]];
++    } completion:^(NSData *record, NSError *error) {
++        BuiltinJIT *manager = weakSelf;
++        if (!manager) return;
++        manager.pairingSession = nil;
++        manager.busy = manager.pairing = NO;
++        if (!record && !error) error = JITError(localize(@"jit.pairing.error.handshake", nil));
++        if (!error && record) {
++            [manager storePairingData:record name:@"OnDevicePairing.plist" error:&error];
++        }
++        if ([error.domain isEqualToString:NSCocoaErrorDomain] && error.code == NSUserCancelledError) {
++            [manager publishStatus:localize(@"jit.pairing.cancelled", nil)];
++        } else {
++            [manager publishStatus:error ? error.localizedDescription : localize(@"jit.pairing.complete", nil)];
++        }
++        completion(error);
++    }];
++}
++
++- (void)cancelOnDevicePairing {
++    [self.pairingSession cancel];
++}
++
++- (BOOL)removePairingFile:(NSError **)error {
++    if (self.busy) { if (error) *error = JITError(localize(@"jit.error.busy", nil)); return NO; }
++    OSStatus status = SecItemDelete((__bridge CFDictionaryRef)self.pairingQuery);
++    if (status != errSecSuccess && status != errSecItemNotFound) {
++        if (error) *error = [NSError errorWithDomain:NSOSStatusErrorDomain code:status userInfo:nil];
++        return NO;
++    }
++    self.txmPresent = nil;
++    [self publishStatus:localize(@"jit.status.idle", nil)];
++    return YES;
++}
++
++- (void)prepareWithCompletion:(void (^)(NSError *))completion {
++    [self runOperation:@"prepare" completion:completion];
++}
++
++- (void)resetDDIWithCompletion:(void (^)(NSError *))completion {
++    [self runOperation:@"resetDDI" completion:completion];
++}
++
++- (void)enableWithReadyHandler:(void (^)(NSError *))handler {
++    [self runOperation:@"enable" completion:handler];
++}
++
++- (void)runOperation:(NSString *)operation completion:(void (^)(NSError *))completion {
++    NSAssert(NSThread.isMainThread, @"JIT requests must start on the main thread");
++    NSString *reason = self.class.unavailableReason;
++    if (!reason && self.busy) reason = localize(@"jit.error.busy", nil);
++    if (!reason && !getEntitlementValue(@"get-task-allow")) reason = localize(@"jit.error.signing", nil);
++    NSData *pairing = nil;
++    if (!reason && ![operation isEqualToString:@"resetDDI"]) {
++        pairing = self.pairingData;
++        if (!pairing.length) reason = localize(@"jit.error.pairing_missing", nil);
++    }
++    if (reason) { completion(JITError(reason)); return; }
++
++    NSMutableDictionary *request = [@{@"operation": operation, @"targetPID": @(getpid()),
++        @"forceScript": @(getPrefBool(@"jit.force_script"))} mutableCopy];
++    if (pairing) request[@"pairingData"] = pairing;
++    BOOL enabling = [operation isEqualToString:@"enable"];
++    if (enabling) {
++        NSData *script = [NSData dataWithContentsOfURL:[NSBundle.mainBundle URLForResource:@"UniversalJIT26" withExtension:@"js"]];
++        if (!script.length) { completion(JITError(localize(@"jit.error.script", nil))); return; }
++        request[@"scriptBase64"] = [script base64EncodedStringWithOptions:0];
++        // Respect the same JIT_FLAGS overrides as the existing Java launcher.
++        request[@"forceScript"] = @(getPrefBool(@"jit.force_script") || DeviceHasJITFlags(JIT_FLAG_FORCE_MIRRORED | JIT_FLAG_HAS_TXM));
++    }
++
++    Class extensionClass = NSClassFromString(@"NSExtension");
++    if (!extensionClass) {
++        dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW);
++        extensionClass = NSClassFromString(@"NSExtension");
++    }
++    NSError *error;
++    NSString *identifier = [NSBundle bundleWithURL:self.class.helperURL].bundleIdentifier;
++    id helper = [extensionClass extensionWithIdentifier:identifier error:&error];
++    if (!helper) { completion(error ?: JITError(localize(@"jit.error.helper", nil))); return; }
++
++    self.helper = helper;
++    self.busy = YES;
++    self.enabling = enabling;
++    self.operation = operation;
++    self.deliveredReady = NO;
++    self.completion = completion;
++    NSUUID *generation = self.generation = NSUUID.UUID;
++    __weak BuiltinJIT *weakSelf = self;
++    [helper setRequestCompletionBlock:^(NSUUID *uuid, NSArray *items) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (![weakSelf.generation isEqual:generation]) return;
++            id response = [items.firstObject isKindOfClass:NSExtensionItem.class] ? [items.firstObject userInfo][ResponseKey] : nil;
++            if (![response isKindOfClass:NSDictionary.class]) {
++                [weakSelf finish:JITError(localize(@"jit.error.response", nil))];
++                return;
++            }
++            weakSelf.txmPresent = [response[@"txmPresent"] isKindOfClass:NSNumber.class] ? response[@"txmPresent"] : nil;
++            NSError *result = [response[@"success"] boolValue] ? nil : JITError(response[@"message"] ?: localize(@"jit.error.response", nil));
++            if (!result && weakSelf.enabling && !weakSelf.deliveredReady && !isJITEnabled(NO)) {
++                result = JITError(localize(@"jit.error.not_ready", nil));
++            }
++            [weakSelf finish:result];
++        });
++    }];
++    [helper setRequestCancellationBlock:^(NSUUID *uuid, NSError *error) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if ([weakSelf.generation isEqual:generation]) [weakSelf finish:error ?: JITError(localize(@"jit.error.interrupted", nil))];
++        });
++    }];
++    [helper setRequestInterruptionBlock:^(NSUUID *uuid) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if ([weakSelf.generation isEqual:generation]) [weakSelf finish:JITError(localize(@"jit.error.interrupted", nil))];
++        });
++    }];
++    [self publishStatus:localize(@"jit.status.working", nil)];
++    NSExtensionItem *item = [NSExtensionItem new];
++    item.userInfo = @{RequestKey: request};
++    [helper beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID *uuid) {
++        dispatch_async(dispatch_get_main_queue(), ^{
++            if (![weakSelf.generation isEqual:generation]) {
++                if (uuid) [helper cancelExtensionRequestWithIdentifier:uuid];
++                return;
++            }
++            weakSelf.requestIdentifier = uuid;
++            if (!uuid) [weakSelf finish:JITError(localize(@"jit.error.helper", nil))];
++        });
++    }];
++    if (enabling) {
++        self.readinessTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
++        dispatch_source_set_timer(self.readinessTimer, DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
++        dispatch_source_set_event_handler(self.readinessTimer, ^{
++            if (isJITEnabled(NO)) [weakSelf deliverReady];
++        });
++        dispatch_resume(self.readinessTimer);
++    }
++    // A script can legitimately remain attached for the entire game. The startup
++    // deadline applies only until readiness, never to an active debugger session.
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
++        if ([weakSelf.generation isEqual:generation] && !weakSelf.deliveredReady) {
++            [weakSelf abort:JITError(localize(@"jit.error.timeout", nil))];
++        }
++    });
++}
++
++- (void)stopReadinessTimer {
++    if (self.readinessTimer) dispatch_source_cancel(self.readinessTimer);
++    self.readinessTimer = nil;
++}
++
++- (void)deliverReady {
++    if (self.deliveredReady) return;
++    self.deliveredReady = YES;
++    [self stopReadinessTimer];
++    [self publishStatus:localize(@"jit.status.attached", nil)];
++    void (^completion)(NSError *) = self.completion;
++    self.completion = nil;
++    if (completion) completion(nil);
++}
++
++- (void)finish:(NSError *)error {
++    [self stopReadinessTimer];
++    void (^completion)(NSError *) = self.completion;
++    self.completion = nil;
++    self.generation = nil;
++    self.requestIdentifier = nil;
++    self.helper = nil;
++    self.busy = NO;
++    NSString *successKey = self.enabling ? @"jit.status.enabled" : ([self.operation isEqualToString:@"resetDDI"] ? @"jit.status.reset" : @"jit.status.prepared");
++    [self publishStatus:error ? error.localizedDescription : localize(successKey, nil)];
++    NSLog(@"[StikJIT] %@", self.status);
++    if (completion) completion(error);
++}
++
++- (void)abort:(NSError *)error {
++    id helper = self.helper;
++    NSUUID *identifier = self.requestIdentifier;
++    [self finish:error];
++    if (identifier) [helper cancelExtensionRequestWithIdentifier:identifier];
++}
++
++- (void)cancelPendingEnable {
++    if (self.busy && self.enabling && !self.deliveredReady) {
++        [self abort:[NSError errorWithDomain:NSCocoaErrorDomain code:NSUserCancelledError userInfo:nil]];
++    }
++}
++
++@end
+diff --git a/Natives/resources/UniversalJIT26.js b/Natives/resources/UniversalJIT26.js
+index 3e1da1f45b..761600cc23 100644
+--- a/Natives/resources/UniversalJIT26.js
++++ b/Natives/resources/UniversalJIT26.js
+@@ -187,20 +187,25 @@ function JIT26PrepareRegion(brkResponse) {
+         let requestRXResponse = send_command(`_M${x1.toString(16)},rx`);
+         log_verbose(`requestRXResponse = ${requestRXResponse}`);
+         
+-        if (!requestRXResponse || requestRXResponse.length === 0) {
+-            log(`Failed to allocate RX memory`);
+-            return;
++        if (!/^[0-9a-f]+$/i.test(requestRXResponse) || /^0+$/.test(requestRXResponse) || /^E[0-9a-f]{2}$/i.test(requestRXResponse)) {
++            throw new Error(`Failed to allocate RX memory: ${requestRXResponse}`);
+         }
+         
+         jitPageAddress = BigInt(`0x${requestRXResponse}`);
+         log(`Allocated JIT page at address: 0x${jitPageAddress.toString(16)}`);
+     }
+ 
+-    let prepareJITPageResponse = prepare_memory_region(jitPageAddress, x1);
++    let prepareJITPageResponse = prepare_memory_region(Number(jitPageAddress), Number(x1));
+     log(`prepareJITPageResponse = ${prepareJITPageResponse}`);
++    if (prepareJITPageResponse !== "OK") {
++        throw new Error(`Failed to prepare JIT memory at 0x${jitPageAddress.toString(16)}: ${prepareJITPageResponse}`);
++    }
+ 
+     let putX0Response = send_command(`P0=${numberToLittleEndianHexString(jitPageAddress)};thread:${tid};`);
+     log(`putX0Response = ${putX0Response}`);
++    if (putX0Response !== "OK") {
++        throw new Error(`Failed to return JIT memory address: ${putX0Response}`);
++    }
+ }
+ 
+ // utilities
+diff --git a/Natives/resources/en.lproj/Localizable.strings b/Natives/resources/en.lproj/Localizable.strings
+index 9541a1fab2..6775cac141 100644
+--- a/Natives/resources/en.lproj/Localizable.strings
++++ b/Natives/resources/en.lproj/Localizable.strings
+@@ -332,3 +332,68 @@
+ "controller_configurator.section.footer.menu_mappings" = "Bindings when the mouse is not locked, such as on the title screen or in the pause menu.";
+ "controller_configurator.section.controller_style" = "Controller type";
+ "controller_configurator.section.footer.controller_style" = "Show different controller button names in this configurator.";
++/* Built-in StikJIT */
++"preference.title.jit_setup" = "JIT setup";
++"jit.method.title" = "JIT method";
++"jit.settings.autosave" = "Changes are saved automatically. Use Back to return to Settings.";
++"jit.method.external" = "External JIT tool";
++"jit.method.builtin" = "Built-in StikJIT";
++"jit.method.wait" = "Wait for debugger";
++"jit.method.detail" = "Built-in StikJIT enables JIT when you start a game or JAR. External JIT opens StikDebug, SideStore, or TrollStore. Wait for debugger leaves activation to your own tool. A failed attempt keeps the selected method.";
++"jit.setup.instructions" = "Requires iOS 17.4 or later, Developer Mode, and a debuggable sideloaded installation. Keep Amethyst's app extension when installing with SideStore. On iOS 27 or later, use Pair this device; otherwise import this device's remote pairing file. Connect LocalDevVPN, and select Built-in StikJIT above. Use Wi-Fi when possible; cellular data may need to be turned off while enabling JIT. Prepare JIT checks connectivity and downloads/mounts the Developer Disk Image; the first download can take several minutes. Game launch also prepares automatically. Pairing data is stored in this device's Keychain.";
++"jit.status.title" = "Status";
++"jit.status.idle" = "Not prepared";
++"jit.status.imported" = "Pairing file imported. Connect LocalDevVPN to prepare.";
++"jit.status.working" = "Preparing the device and Developer Disk Image. Keep LocalDevVPN connected; the first download may take several minutes.";
++"jit.status.prepared" = "Device ready. JIT will be enabled when you launch a game.";
++"jit.status.attached" = "Debugger attached. Starting the game.";
++"jit.status.enabled" = "JIT session completed.";
++"jit.status.reset" = "Developer Disk Image cache reset.";
++"jit.pairing.import" = "Import pairing file";
++"jit.pairing.missing" = "No pairing record saved";
++"jit.pairing.remove" = "Remove pairing file";
++"jit.pairing.remove_confirm" = "Remove the saved pairing record from the Keychain? Pair this device or import a remote pairing file again to use built-in StikJIT.";
++"jit.prepare" = "Prepare JIT";
++"jit.txm.title" = "TXM / SPTM";
++"jit.txm.present" = "Present";
++"jit.txm.absent" = "Not present";
++"jit.txm.unknown" = "Unknown — prepare the device to check";
++"jit.force_script" = "Force JIT script";
++"jit.force_script.detail" = "Always run Amethyst's Universal JIT script, including on devices without TXM. Leave off unless troubleshooting.";
++"jit.reset_ddi" = "Reset Developer Disk Image";
++"jit.error.device" = "Built-in StikJIT requires a physical iPhone or iPad.";
++"jit.error.os" = "Built-in StikJIT requires iOS 17.4 or later. Select an external JIT method on this device.";
++"jit.error.livecontainer" = "This build supports built-in StikJIT in directly sideloaded installations. Inside LiveContainer, select External JIT tool.";
++"jit.error.helper" = "The JIT helper is missing or could not start. Reinstall a build containing AmethystJITHelper.appex and keep app extensions when SideStore asks.";
++"jit.error.busy" = "A JIT helper operation is already running.";
++"jit.error.pairing_format" = "Choose this device's remote pairing plist with public_key, private_key, and identifier fields. A USB/SideStore pairing file is not a remote pairing file.";
++"jit.error.pairing_missing" = "Pair this device or import its remote pairing file in Settings → JIT setup first.";
++"jit.error.signing" = "This installation does not have get-task-allow. Reinstall with a signing method that preserves this entitlement.";
++"jit.error.script" = "Amethyst's Universal JIT script is missing. Reinstall the app.";
++"jit.error.response" = "The JIT helper returned an invalid response.";
++"jit.error.interrupted" = "The JIT helper stopped unexpectedly. Check LocalDevVPN and try again.";
++"jit.error.not_ready" = "The helper finished before JIT was ready. Check the pairing file and LocalDevVPN, then retry.";
++"jit.error.timeout" = "Timed out waiting for JIT. Check Developer Mode, LocalDevVPN, and the pairing file, then retry.";
++
++/* On-device pairing */
++"login.jit.on_launch" = "JIT will be enabled when a game starts";
++"jit.pairing.local" = "Pair this device";
++"jit.pairing.local.detail" = "Create a pairing record on iOS 27 or later, without a computer.";
++"jit.pairing.local.instructions" = "Connect to Wi-Fi and allow Local Network and notification access. After the pairing host appears in Status, open Settings → Privacy & Security → Developer Mode and select Pair with Amethyst-xxxxxx. Enter the code from the notification, then return here. Amethyst plays silent audio only during this three-minute pairing session to stay active in Settings. The record is saved automatically; an existing record is replaced only after successful pairing.";
++"jit.pairing.local.start" = "Start pairing";
++"jit.pairing.local.cancel" = "Cancel on-device pairing";
++"jit.pairing.local.cancel_detail" = "Stop advertising and close the pairing connection.";
++"jit.pairing.starting" = "Requesting permission and starting the pairing host…";
++"jit.pairing.waiting" = "Ready: %@. Open Settings → Privacy & Security → Developer Mode, then pair with this name.";
++"jit.pairing.pin.status" = "Pairing code: %@. Enter it in Settings.";
++"jit.pairing.pin.title" = "Amethyst pairing code";
++"jit.pairing.pin.body" = "Enter %@ in Settings to finish pairing.";
++"jit.pairing.complete" = "Pairing saved in Keychain. Connect LocalDevVPN and select Built-in StikJIT to prepare.";
++"jit.pairing.cancelled" = "Pairing cancelled. The saved record was kept.";
++"jit.pairing.error.os" = "On-device pairing requires iOS 27 or later. Import a remote pairing file on older versions.";
++"jit.pairing.error.framework" = "The pairing framework is missing or could not load. Reinstall the full built-in JIT package.";
++"jit.pairing.error.notifications" = "Allow Amethyst alert notifications so the pairing code can be shown while Settings is open, then retry.";
++"jit.pairing.error.background" = "Pairing could not stay active in the background. Return to Amethyst and retry.";
++"jit.pairing.error.network" = "The pairing host could not advertise or accept a connection. Allow Local Network access and connect to Wi-Fi, then retry.";
++"jit.pairing.error.handshake" = "Pairing failed. Check the code in Settings and retry. The saved pairing record was kept.";
++"jit.pairing.error.timeout" = "Pairing timed out after three minutes. Return to Amethyst and start a new session.";
+diff --git a/Natives/resources/licenses/StikJIT-MPL-2.0.txt b/Natives/resources/licenses/StikJIT-MPL-2.0.txt
+new file mode 100644
+index 0000000000..a612ad9813
+--- /dev/null
++++ b/Natives/resources/licenses/StikJIT-MPL-2.0.txt
+@@ -0,0 +1,373 @@
++Mozilla Public License Version 2.0
++==================================
++
++1. Definitions
++--------------
++
++1.1. "Contributor"
++    means each individual or legal entity that creates, contributes to
++    the creation of, or owns Covered Software.
++
++1.2. "Contributor Version"
++    means the combination of the Contributions of others (if any) used
++    by a Contributor and that particular Contributor's Contribution.
++
++1.3. "Contribution"
++    means Covered Software of a particular Contributor.
++
++1.4. "Covered Software"
++    means Source Code Form to which the initial Contributor has attached
++    the notice in Exhibit A, the Executable Form of such Source Code
++    Form, and Modifications of such Source Code Form, in each case
++    including portions thereof.
++
++1.5. "Incompatible With Secondary Licenses"
++    means
++
++    (a) that the initial Contributor has attached the notice described
++        in Exhibit B to the Covered Software; or
++
++    (b) that the Covered Software was made available under the terms of
++        version 1.1 or earlier of the License, but not also under the
++        terms of a Secondary License.
++
++1.6. "Executable Form"
++    means any form of the work other than Source Code Form.
++
++1.7. "Larger Work"
++    means a work that combines Covered Software with other material, in
++    a separate file or files, that is not Covered Software.
++
++1.8. "License"
++    means this document.
++
++1.9. "Licensable"
++    means having the right to grant, to the maximum extent possible,
++    whether at the time of the initial grant or subsequently, any and
++    all of the rights conveyed by this License.
++
++1.10. "Modifications"
++    means any of the following:
++
++    (a) any file in Source Code Form that results from an addition to,
++        deletion from, or modification of the contents of Covered
++        Software; or
++
++    (b) any new file in Source Code Form that contains any Covered
++        Software.
++
++1.11. "Patent Claims" of a Contributor
++    means any patent claim(s), including without limitation, method,
++    process, and apparatus claims, in any patent Licensable by such
++    Contributor that would be infringed, but for the grant of the
++    License, by the making, using, selling, offering for sale, having
++    made, import, or transfer of either its Contributions or its
++    Contributor Version.
++
++1.12. "Secondary License"
++    means either the GNU General Public License, Version 2.0, the GNU
++    Lesser General Public License, Version 2.1, the GNU Affero General
++    Public License, Version 3.0, or any later versions of those
++    licenses.
++
++1.13. "Source Code Form"
++    means the form of the work preferred for making modifications.
++
++1.14. "You" (or "Your")
++    means an individual or a legal entity exercising rights under this
++    License. For legal entities, "You" includes any entity that
++    controls, is controlled by, or is under common control with You. For
++    purposes of this definition, "control" means (a) the power, direct
++    or indirect, to cause the direction or management of such entity,
++    whether by contract or otherwise, or (b) ownership of more than
++    fifty percent (50%) of the outstanding shares or beneficial
++    ownership of such entity.
++
++2. License Grants and Conditions
++--------------------------------
++
++2.1. Grants
++
++Each Contributor hereby grants You a world-wide, royalty-free,
++non-exclusive license:
++
++(a) under intellectual property rights (other than patent or trademark)
++    Licensable by such Contributor to use, reproduce, make available,
++    modify, display, perform, distribute, and otherwise exploit its
++    Contributions, either on an unmodified basis, with Modifications, or
++    as part of a Larger Work; and
++
++(b) under Patent Claims of such Contributor to make, use, sell, offer
++    for sale, have made, import, and otherwise transfer either its
++    Contributions or its Contributor Version.
++
++2.2. Effective Date
++
++The licenses granted in Section 2.1 with respect to any Contribution
++become effective for each Contribution on the date the Contributor first
++distributes such Contribution.
++
++2.3. Limitations on Grant Scope
++
++The licenses granted in this Section 2 are the only rights granted under
++this License. No additional rights or licenses will be implied from the
++distribution or licensing of Covered Software under this License.
++Notwithstanding Section 2.1(b) above, no patent license is granted by a
++Contributor:
++
++(a) for any code that a Contributor has removed from Covered Software;
++    or
++
++(b) for infringements caused by: (i) Your and any other third party's
++    modifications of Covered Software, or (ii) the combination of its
++    Contributions with other software (except as part of its Contributor
++    Version); or
++
++(c) under Patent Claims infringed by Covered Software in the absence of
++    its Contributions.
++
++This License does not grant any rights in the trademarks, service marks,
++or logos of any Contributor (except as may be necessary to comply with
++the notice requirements in Section 3.4).
++
++2.4. Subsequent Licenses
++
++No Contributor makes additional grants as a result of Your choice to
++distribute the Covered Software under a subsequent version of this
++License (see Section 10.2) or under the terms of a Secondary License (if
++permitted under the terms of Section 3.3).
++
++2.5. Representation
++
++Each Contributor represents that the Contributor believes its
++Contributions are its original creation(s) or it has sufficient rights
++to grant the rights to its Contributions conveyed by this License.
++
++2.6. Fair Use
++
++This License is not intended to limit any rights You have under
++applicable copyright doctrines of fair use, fair dealing, or other
++equivalents.
++
++2.7. Conditions
++
++Sections 3.1, 3.2, 3.3, and 3.4 are conditions of the licenses granted
++in Section 2.1.
++
++3. Responsibilities
++-------------------
++
++3.1. Distribution of Source Form
++
++All distribution of Covered Software in Source Code Form, including any
++Modifications that You create or to which You contribute, must be under
++the terms of this License. You must inform recipients that the Source
++Code Form of the Covered Software is governed by the terms of this
++License, and how they can obtain a copy of this License. You may not
++attempt to alter or restrict the recipients' rights in the Source Code
++Form.
++
++3.2. Distribution of Executable Form
++
++If You distribute Covered Software in Executable Form then:
++
++(a) such Covered Software must also be made available in Source Code
++    Form, as described in Section 3.1, and You must inform recipients of
++    the Executable Form how they can obtain a copy of such Source Code
++    Form by reasonable means in a timely manner, at a charge no more
++    than the cost of distribution to the recipient; and
++
++(b) You may distribute such Executable Form under the terms of this
++    License, or sublicense it under different terms, provided that the
++    license for the Executable Form does not attempt to limit or alter
++    the recipients' rights in the Source Code Form under this License.
++
++3.3. Distribution of a Larger Work
++
++You may create and distribute a Larger Work under terms of Your choice,
++provided that You also comply with the requirements of this License for
++the Covered Software. If the Larger Work is a combination of Covered
++Software with a work governed by one or more Secondary Licenses, and the
++Covered Software is not Incompatible With Secondary Licenses, this
++License permits You to additionally distribute such Covered Software
++under the terms of such Secondary License(s), so that the recipient of
++the Larger Work may, at their option, further distribute the Covered
++Software under the terms of either this License or such Secondary
++License(s).
++
++3.4. Notices
++
++You may not remove or alter the substance of any license notices
++(including copyright notices, patent notices, disclaimers of warranty,
++or limitations of liability) contained within the Source Code Form of
++the Covered Software, except that You may alter any license notices to
++the extent required to remedy known factual inaccuracies.
++
++3.5. Application of Additional Terms
++
++You may choose to offer, and to charge a fee for, warranty, support,
++indemnity or liability obligations to one or more recipients of Covered
++Software. However, You may do so only on Your own behalf, and not on
++behalf of any Contributor. You must make it absolutely clear that any
++such warranty, support, indemnity, or liability obligation is offered by
++You alone, and You hereby agree to indemnify every Contributor for any
++liability incurred by such Contributor as a result of warranty, support,
++indemnity or liability terms You offer. You may include additional
++disclaimers of warranty and limitations of liability specific to any
++jurisdiction.
++
++4. Inability to Comply Due to Statute or Regulation
++---------------------------------------------------
++
++If it is impossible for You to comply with any of the terms of this
++License with respect to some or all of the Covered Software due to
++statute, judicial order, or regulation then You must: (a) comply with
++the terms of this License to the maximum extent possible; and (b)
++describe the limitations and the code they affect. Such description must
++be placed in a text file included with all distributions of the Covered
++Software under this License. Except to the extent prohibited by statute
++or regulation, such description must be sufficiently detailed for a
++recipient of ordinary skill to be able to understand it.
++
++5. Termination
++--------------
++
++5.1. The rights granted under this License will terminate automatically
++if You fail to comply with any of its terms. However, if You become
++compliant, then the rights granted under this License from a particular
++Contributor are reinstated (a) provisionally, unless and until such
++Contributor explicitly and finally terminates Your grants, and (b) on an
++ongoing basis, if such Contributor fails to notify You of the
++non-compliance by some reasonable means prior to 60 days after You have
++come back into compliance. Moreover, Your grants from a particular
++Contributor are reinstated on an ongoing basis if such Contributor
++notifies You of the non-compliance by some reasonable means, this is the
++first time You have received notice of non-compliance with this License
++from such Contributor, and You become compliant prior to 30 days after
++Your receipt of the notice.
++
++5.2. If You initiate litigation against any entity by asserting a patent
++infringement claim (excluding declaratory judgment actions,
++counter-claims, and cross-claims) alleging that a Contributor Version
++directly or indirectly infringes any patent, then the rights granted to
++You by any and all Contributors for the Covered Software under Section
++2.1 of this License shall terminate.
++
++5.3. In the event of termination under Sections 5.1 or 5.2 above, all
++end user license agreements (excluding distributors and resellers) which
++have been validly granted by You or Your distributors under this License
++prior to termination shall survive termination.
++
++************************************************************************
++*                                                                      *
++*  6. Disclaimer of Warranty                                           *
++*  -------------------------                                           *
++*                                                                      *
++*  Covered Software is provided under this License on an "as is"       *
++*  basis, without warranty of any kind, either expressed, implied, or  *
++*  statutory, including, without limitation, warranties that the       *
++*  Covered Software is free of defects, merchantable, fit for a        *
++*  particular purpose or non-infringing. The entire risk as to the     *
++*  quality and performance of the Covered Software is with You.        *
++*  Should any Covered Software prove defective in any respect, You     *
++*  (not any Contributor) assume the cost of any necessary servicing,   *
++*  repair, or correction. This disclaimer of warranty constitutes an   *
++*  essential part of this License. No use of any Covered Software is   *
++*  authorized under this License except under this disclaimer.         *
++*                                                                      *
++************************************************************************
++
++************************************************************************
++*                                                                      *
++*  7. Limitation of Liability                                          *
++*  --------------------------                                          *
++*                                                                      *
++*  Under no circumstances and under no legal theory, whether tort      *
++*  (including negligence), contract, or otherwise, shall any           *
++*  Contributor, or anyone who distributes Covered Software as          *
++*  permitted above, be liable to You for any direct, indirect,         *
++*  special, incidental, or consequential damages of any character      *
++*  including, without limitation, damages for lost profits, loss of    *
++*  goodwill, work stoppage, computer failure or malfunction, or any    *
++*  and all other commercial damages or losses, even if such party      *
++*  shall have been informed of the possibility of such damages. This   *
++*  limitation of liability shall not apply to liability for death or   *
++*  personal injury resulting from such party's negligence to the       *
++*  extent applicable law prohibits such limitation. Some               *
++*  jurisdictions do not allow the exclusion or limitation of           *
++*  incidental or consequential damages, so this exclusion and          *
++*  limitation may not apply to You.                                    *
++*                                                                      *
++************************************************************************
++
++8. Litigation
++-------------
++
++Any litigation relating to this License may be brought only in the
++courts of a jurisdiction where the defendant maintains its principal
++place of business and such litigation shall be governed by laws of that
++jurisdiction, without reference to its conflict-of-law provisions.
++Nothing in this Section shall prevent a party's ability to bring
++cross-claims or counter-claims.
++
++9. Miscellaneous
++----------------
++
++This License represents the complete agreement concerning the subject
++matter hereof. If any provision of this License is held to be
++unenforceable, such provision shall be reformed only to the extent
++necessary to make it enforceable. Any law or regulation which provides
++that the language of a contract shall be construed against the drafter
++shall not be used to construe this License against a Contributor.
++
++10. Versions of the License
++---------------------------
++
++10.1. New Versions
++
++Mozilla Foundation is the license steward. Except as provided in Section
++10.3, no one other than the license steward has the right to modify or
++publish new versions of this License. Each version will be given a
++distinguishing version number.
++
++10.2. Effect of New Versions
++
++You may distribute the Covered Software under the terms of the version
++of the License under which You originally received the Covered Software,
++or under the terms of any subsequent version published by the license
++steward.
++
++10.3. Modified Versions
++
++If you create software not governed by this License, and you want to
++create a new license for such software, you may create and use a
++modified version of this License if you rename the license and remove
++any references to the name of the license steward (except to note that
++such modified license differs from this License).
++
++10.4. Distributing Source Code Form that is Incompatible With Secondary
++Licenses
++
++If You choose to distribute Source Code Form that is Incompatible With
++Secondary Licenses under the terms of this version of the License, the
++notice described in Exhibit B of this License must be attached.
++
++Exhibit A - Source Code Form License Notice
++-------------------------------------------
++
++  This Source Code Form is subject to the terms of the Mozilla Public
++  License, v. 2.0. If a copy of the MPL was not distributed with this
++  file, You can obtain one at http://mozilla.org/MPL/2.0/.
++
++If it is not possible or desirable to put the notice in a particular
++file, then You may include the notice in a location (such as a LICENSE
++file in a relevant directory) where a recipient would be likely to look
++for such a notice.
++
++You may add additional accurate notices of copyright ownership.
++
++Exhibit B - "Incompatible With Secondary Licenses" Notice
++---------------------------------------------------------
++
++  This Source Code Form is "Incompatible With Secondary Licenses", as
++  defined by the Mozilla Public License, v. 2.0.
+diff --git a/Natives/resources/licenses/StikJIT-NOTICE.txt b/Natives/resources/licenses/StikJIT-NOTICE.txt
+new file mode 100644
+index 0000000000..9294718c47
+--- /dev/null
++++ b/Natives/resources/licenses/StikJIT-NOTICE.txt
+@@ -0,0 +1,25 @@
++StikJIT 2.0.1
++Source: https://github.com/StikDebug/StikJIT/tree/b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a
++License: Mozilla Public License 2.0 (StikJIT-MPL-2.0.txt).
++The framework is built from pinned source with Amethyst's MPL-2.0 changes in
++JITHelper/StikJIT/: full-width JIT memory addresses, checked page writes, and
++JavaScript error propagation. Corresponding source is available in this
++Amethyst repository at the revision used to build the app:
++https://github.com/LxnChan/Amethyst-iOS/tree/codex/builtin-stikjit-ci/JITHelper/StikJIT
++
++The framework includes the idevice library and FFI.
++Source: https://github.com/jkcoxson/idevice
++License: MIT (idevice-MIT.txt).
++
++On-device pairing also links an unmodified MIT idevice FFI static library,
++with a matching header, from StikDebug commit:
++7a80dfce28eeb501faca6498d1746949ac921e74
++https://github.com/StikDebug/StikDebug/tree/7a80dfce28eeb501faca6498d1746949ac921e74/StikDebug/idevice
++It is linked into the separately signed AmethystPairing framework. Amethyst's
++pairing coordinator and interface are implemented in JITPairing/.
++
++Amethyst's UniversalJIT26.js and UniversalJIT26Extension.js remain its existing
++debugger protocol. The framework is hosted in a separate AmethystJITHelper
++extension using the classic NSExtension process model also used by LiveContainer
++and iDeck/Madeira. iDeck's integration was consulted as an architecture reference:
++https://github.com/kuscholar/iDeck/tree/main/app/MadeiraJITHelper
+diff --git a/Natives/resources/licenses/idevice-MIT.txt b/Natives/resources/licenses/idevice-MIT.txt
+new file mode 100644
+index 0000000000..bae7492bb1
+--- /dev/null
++++ b/Natives/resources/licenses/idevice-MIT.txt
+@@ -0,0 +1,7 @@
++Copyright 2026 Jackson Coxson
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+diff --git a/Natives/resources/zh-Hans.lproj/Localizable.strings b/Natives/resources/zh-Hans.lproj/Localizable.strings
+index 922c47c88c..6846bc8e9b 100644
+--- a/Natives/resources/zh-Hans.lproj/Localizable.strings
++++ b/Natives/resources/zh-Hans.lproj/Localizable.strings
+@@ -284,3 +284,68 @@
+ "controller_configurator.section.footer.menu_mappings" = "当鼠标未被锁定时，如在标题屏幕或暂停菜单中时绑定。";
+ "controller_configurator.section.controller_style" = "手柄类型";
+ "controller_configurator.section.footer.controller_style" = "在此配置器中显示不同的手柄按钮名称。";
++/* 内置 StikJIT */
++"preference.title.jit_setup" = "JIT 设置";
++"jit.method.title" = "JIT 启用方式";
++"jit.settings.autosave" = "更改会自动保存，点击左上角返回按钮即可回到设置。";
++"jit.method.external" = "外部 JIT 工具";
++"jit.method.builtin" = "内置 StikJIT";
++"jit.method.wait" = "等待调试器";
++"jit.method.detail" = "内置 StikJIT 会在启动游戏或 JAR 时获取 JIT。外部工具会打开 StikDebug、SideStore 或 TrollStore；等待调试器则由你手动启用。启用失败后会保留当前选择。";
++"jit.setup.instructions" = "需要 iOS 17.4 或更高版本、开发者模式，以及允许调试的侧载签名。通过 SideStore 安装时，请保留 Amethyst 的应用扩展。iOS 27 或更高版本可使用“本机配对”，也可导入本机的远程配对文件。连接 LocalDevVPN，并在上方选择“内置 StikJIT”。建议使用 Wi-Fi；通过蜂窝网络启用时可能需要暂时关闭蜂窝数据。“准备 JIT”会检查连接并下载、挂载开发者磁盘映像，首次下载可能需要数分钟；启动游戏时也会自动准备。配对数据保存在本机钥匙串中。";
++"jit.status.title" = "状态";
++"jit.status.idle" = "尚未准备";
++"jit.status.imported" = "已导入配对文件，请连接 LocalDevVPN 后准备。";
++"jit.status.working" = "正在准备设备和开发者磁盘映像，请保持 LocalDevVPN 连接。首次下载可能需要数分钟。";
++"jit.status.prepared" = "设备已准备好，启动游戏时会获取 JIT。";
++"jit.status.attached" = "调试器已连接，正在启动游戏。";
++"jit.status.enabled" = "JIT 会话已完成。";
++"jit.status.reset" = "已重置开发者磁盘映像缓存。";
++"jit.pairing.import" = "导入配对文件";
++"jit.pairing.missing" = "尚未保存配对记录";
++"jit.pairing.remove" = "移除配对文件";
++"jit.pairing.remove_confirm" = "从钥匙串移除保存的配对记录？下次使用内置 StikJIT 时需要重新配对或导入远程配对文件。";
++"jit.prepare" = "准备 JIT";
++"jit.txm.title" = "TXM / SPTM";
++"jit.txm.present" = "存在";
++"jit.txm.absent" = "不存在";
++"jit.txm.unknown" = "未知，请先准备设备";
++"jit.force_script" = "强制运行 JIT 脚本";
++"jit.force_script.detail" = "即使设备没有 TXM，也运行 Amethyst 的 Universal JIT 脚本。通常保持关闭，仅在排查问题时使用。";
++"jit.reset_ddi" = "重置开发者磁盘映像";
++"jit.error.device" = "内置 StikJIT 需要实体 iPhone 或 iPad。";
++"jit.error.os" = "内置 StikJIT 需要 iOS 17.4 或更高版本，请在此设备上选择外部 JIT 方式。";
++"jit.error.livecontainer" = "此构建的内置 StikJIT 支持直接侧载安装。在 LiveContainer 中请选择“外部 JIT 工具”。";
++"jit.error.helper" = "JIT 辅助扩展缺失或无法启动。请重新安装包含 AmethystJITHelper.appex 的构建，并在 SideStore 提示时保留应用扩展。";
++"jit.error.busy" = "已有 JIT 辅助操作正在运行。";
++"jit.error.pairing_format" = "请选择本机的远程配对 plist 文件，需要包含 public_key、private_key 和 identifier 字段。USB 或 SideStore 配对文件不能直接作为远程配对文件使用。";
++"jit.error.pairing_missing" = "请先在“设置 → JIT 设置”中进行本机配对或导入本机的远程配对文件。";
++"jit.error.signing" = "当前签名缺少 get-task-allow 权限，请使用保留该权限的方式重新侧载。";
++"jit.error.script" = "缺少 Amethyst 的 Universal JIT 脚本，请重新安装应用。";
++"jit.error.response" = "JIT 辅助扩展返回了无效响应。";
++"jit.error.interrupted" = "JIT 辅助扩展意外停止，请检查 LocalDevVPN 后重试。";
++"jit.error.not_ready" = "JIT 就绪前辅助扩展已退出，请检查配对文件和 LocalDevVPN 后重试。";
++"jit.error.timeout" = "等待 JIT 超时，请检查开发者模式、LocalDevVPN 和配对文件后重试。";
++
++/* On-device pairing */
++"login.jit.on_launch" = "启动游戏时启用 JIT";
++"jit.pairing.local" = "本机配对";
++"jit.pairing.local.detail" = "iOS 27 及以上可直接配对，无需电脑。";
++"jit.pairing.local.instructions" = "连接 Wi-Fi，并允许本地网络和通知权限。状态显示配对主机后，打开系统“设置 → 隐私与安全性 → 开发者模式”，选择“与 Amethyst-xxxxxx 配对”，输入通知中显示的配对码，然后返回本应用。配对期间会临时播放静音音频以保持后台运行，最多三分钟。成功后自动保存，原有配对仅在新配对成功后才会替换。";
++"jit.pairing.local.start" = "开始配对";
++"jit.pairing.local.cancel" = "取消本机配对";
++"jit.pairing.local.cancel_detail" = "停止广播并关闭配对连接。";
++"jit.pairing.starting" = "正在请求权限并启动配对主机…";
++"jit.pairing.waiting" = "配对主机已就绪：%@。请前往系统“设置 → 隐私与安全性 → 开发者模式”，选择与此主机配对。";
++"jit.pairing.pin.status" = "配对码：%@。请在系统设置中输入。";
++"jit.pairing.pin.title" = "Amethyst 配对码";
++"jit.pairing.pin.body" = "请在系统设置中输入 %@ 完成配对。";
++"jit.pairing.complete" = "配对成功，已保存到钥匙串。请连接 LocalDevVPN，选择“内置 StikJIT”后准备。";
++"jit.pairing.cancelled" = "已取消配对，原有配对记录已保留。";
++"jit.pairing.error.os" = "本机配对需要 iOS 27 或更高版本。旧系统请导入远程配对文件。";
++"jit.pairing.error.framework" = "配对框架缺失或无法加载，请重新安装包含内置 JIT 的完整安装包。";
++"jit.pairing.error.notifications" = "请允许 Amethyst 显示通知，以便在系统设置中查看配对码，然后重试。";
++"jit.pairing.error.background" = "配对无法继续在后台运行，请返回 Amethyst 后重试。";
++"jit.pairing.error.network" = "无法广播配对主机或接受连接，请允许本地网络访问并连接 Wi-Fi 后重试。";
++"jit.pairing.error.handshake" = "配对失败，请检查系统设置中的配对码后重试。原有配对记录已保留。";
++"jit.pairing.error.timeout" = "配对已超过三分钟，请返回 Amethyst 并重新开始配对。";
+diff --git a/Natives/resources/zh-Hant.lproj/Localizable.strings b/Natives/resources/zh-Hant.lproj/Localizable.strings
+index 875996d618..49b0732be5 100644
+--- a/Natives/resources/zh-Hant.lproj/Localizable.strings
++++ b/Natives/resources/zh-Hant.lproj/Localizable.strings
+@@ -191,3 +191,27 @@
+ "preference.title.debug_show_layout_overlap" = "顯示重複的佈局";
+ "preference.detail.debug_show_layout_overlap" = "通過用透明顏色來覆蓋所有視圖，來顯示重複的視圖";
+ "controller_configurator.playstation.title.named_back" = "選擇";
++
++/* On-device pairing */
++"jit.settings.autosave" = "變更會自動儲存，點選左上角返回按鈕即可回到設定。";
++"login.jit.on_launch" = "啟動遊戲時啟用 JIT";
++"jit.pairing.local" = "本機配對";
++"jit.pairing.local.detail" = "iOS 27 及以上可直接配對，無需電腦。";
++"jit.pairing.local.instructions" = "連接 Wi-Fi，並允許本機網路和通知權限。狀態顯示配對主機後，打開系統「設定 → 隱私權與安全性 → 開發者模式」，選擇「與 Amethyst-xxxxxx 配對」，輸入通知中的配對碼，然後返回本應用程式。配對期間會暫時播放靜音音訊以維持背景執行，最多三分鐘。成功後自動儲存，原有配對只在新配對成功後才會替換。";
++"jit.pairing.local.start" = "開始配對";
++"jit.pairing.local.cancel" = "取消本機配對";
++"jit.pairing.local.cancel_detail" = "停止廣播並關閉配對連線。";
++"jit.pairing.starting" = "正在請求權限並啟動配對主機…";
++"jit.pairing.waiting" = "配對主機已就緒：%@。請前往系統「設定 → 隱私權與安全性 → 開發者模式」，選擇與此主機配對。";
++"jit.pairing.pin.status" = "配對碼：%@。請在系統設定中輸入。";
++"jit.pairing.pin.title" = "Amethyst 配對碼";
++"jit.pairing.pin.body" = "請在系統設定中輸入 %@ 完成配對。";
++"jit.pairing.complete" = "配對成功，已儲存至鑰匙圈。請連接 LocalDevVPN，選擇「內建 StikJIT」後準備。";
++"jit.pairing.cancelled" = "已取消配對，原有配對記錄已保留。";
++"jit.pairing.error.os" = "本機配對需要 iOS 27 或更新版本。舊系統請匯入遠端配對檔案。";
++"jit.pairing.error.framework" = "配對框架遺失或無法載入，請重新安裝包含內建 JIT 的完整安裝包。";
++"jit.pairing.error.notifications" = "請允許 Amethyst 顯示通知，以便在系統設定中查看配對碼，然後重試。";
++"jit.pairing.error.background" = "配對無法繼續在背景執行，請返回 Amethyst 後重試。";
++"jit.pairing.error.network" = "無法廣播配對主機或接受連線，請允許本機網路存取並連接 Wi-Fi 後重試。";
++"jit.pairing.error.handshake" = "配對失敗，請檢查系統設定中的配對碼後重試。原有配對記錄已保留。";
++"jit.pairing.error.timeout" = "配對已超過三分鐘，請返回 Amethyst 並重新開始配對。";
+diff --git a/Natives/utils.m b/Natives/utils.m
+index 0350f9cc4f..c2c6ad9958 100644
+--- a/Natives/utils.m
++++ b/Natives/utils.m
+@@ -14,13 +14,15 @@
+ 
+ BOOL getEntitlementValue(NSString *key) {
+     void *secTask = SecTaskCreateFromSelf(NULL);
+-    CFTypeRef value = SecTaskCopyValueForEntitlement(SecTaskCreateFromSelf(NULL), key, nil);
++    if (!secTask) return NO;
++    CFTypeRef value = SecTaskCopyValueForEntitlement(secTask, key, nil);
+     CFRelease(secTask);
+     if (value == nil) {
+         return NO;
+     }
++    BOOL enabled = ![(__bridge id)value isKindOfClass:NSNumber.class] || [(__bridge id)value boolValue];
+     CFRelease(value);
+-    return ![(__bridge id)value isKindOfClass:NSNumber.class] || [(__bridge id)value boolValue];
++    return enabled;
+ }
+ 
+ BOOL isJITEnabled(BOOL checkCSFlags) {
+diff --git a/README.md b/README.md
+index 29a5bd657f..adbc2a7b84 100644
+--- a/README.md
++++ b/README.md
+@@ -74,6 +74,23 @@ Amethyst makes use of **just-in-time compilation**, or JIT, to provide usable sp
+ (*) AltServer running on the local network is required.
+ (#) Only the first time.
+ 
++## Built-in StikJIT
++
++Directly sideloaded iOS builds can include a StikJIT helper. Open **Settings →
++JIT setup** to pair this device on iOS 27 or later, or import its remote pairing
++file, and select **Built-in StikJIT**. LocalDevVPN and Developer Mode are required. See the
++[setup and build instructions](docs/builtin-stikjit.md), including SideStore's
++app-extension requirements and validation limits.
++
++### GitHub Actions builds
++
++Pushes, pull requests, and **Actions → Development build → Run workflow** build
++iOS packages with the helper included. Download the
++`org.angelauramc.amethyst-ios.ipa` artifact, extract its IPA, and install it with
++SideStore, keeping app extensions. Apple signing secrets are not needed for
++these packages; SideStore signs them during installation. See the
++[CI details](docs/builtin-stikjit.md#github-actions).
++
+ ## Contributors
+ Amethyst is amazing, and surprisingly stable, and it wouldn't be this way without the commmunity that helped and contribute to the project! Some notable names:
+ 
+diff --git a/docs/builtin-stikjit.md b/docs/builtin-stikjit.md
+new file mode 100644
+index 0000000000..20bc542cf8
+--- /dev/null
++++ b/docs/builtin-stikjit.md
+@@ -0,0 +1,211 @@
++# Built-in StikJIT
++
++Amethyst can run StikJIT in a bundled classic app extension. The host remains
++Objective-C and keeps its iOS 14 deployment target; only the helper loads Swift
++and StikJIT, and its minimum OS is iOS 17.4.
++
++## Using it with SideStore
++
++1. Install the IPA directly with SideStore and keep app extensions. Enable
++   Developer Mode. The app must be signed with `get-task-allow`.
++2. Obtain this device's **remote pairing file**, or use the on-device pairing
++   flow below on iOS 27 or later.
++3. Open **Settings → JIT setup**, import the file if needed, connect LocalDevVPN,
++   and select **Built-in StikJIT**.
++4. Optionally select **Prepare JIT** to check connectivity and prepare the DDI.
++   Launching a game or JAR also performs preparation automatically.
++5. Start the game. The helper prepares the DDI, attaches to Amethyst's current
++   PID, and runs the app's existing Universal JIT script where required.
++
++Use Wi-Fi when available. If the loopback tunnel is unreachable over cellular,
++temporarily disable cellular data while enabling JIT. Following an OS update,
++**Reset Developer Disk Image** removes the helper's DDI cache so preparation can
++download it again. A reset is a cache operation, not confirmation that the DDI
++is mounted or JIT enabled.
++
++This integration supports importing records and pairing the same phone on iOS
++27 or later. It does not manage VPN settings. Built-in JIT is disabled in LiveContainer, simulators,
++and non-iOS device targets in this implementation. The external JIT tool and
++wait-for-debugger methods remain available. Existing installations retain the
++external method until the user selects built-in JIT.
++
++### On-device pairing (iOS 27 or later)
++
++1. Connect to Wi-Fi, enable Developer Mode, and open **Settings → JIT setup →
++   Pair this device** in Amethyst. Allow Local Network and alert notifications.
++2. Wait for the `Amethyst-xxxxxx` host name to appear in Status. In the system
++   **Settings → Privacy & Security → Developer Mode**, choose **Pair with** that
++   host. Enter the pairing code shown by Amethyst's notification.
++3. Return to Amethyst. On success the remote pairing record is saved in the
++   device-only Keychain, without exporting a file. Connect LocalDevVPN and select
++   **Built-in StikJIT**, then prepare or launch a game.
++
++Only the same phone may connect to this pairing listener; pairing other devices
++is deliberately rejected. A failed or cancelled attempt preserves the saved
++record. The session can be cancelled in JIT setup and expires after three
++minutes. Silent background audio keeps the app active while system Settings is
++open; audio, Bonjour advertising, sockets, and PIN notifications are cleaned up
++when the session ends. Pairing data stays in memory until it reaches Keychain.
++Earlier iOS versions continue to use file import.
++
++## Building
++
++On macOS, initialize submodules and use the project's existing JDK 8/native
++build prerequisites. StikJIT 2.0.1 recommends **Xcode 27.1 or newer** because of
++its generated Swift interfaces.
++
++```sh
++git submodule update --init --recursive
++gmake -j4 dsym package PLATFORM=2 BUILTIN_STIKJIT=1
++```
++
++`BUILTIN_STIKJIT` defaults to `1` for iOS device builds on macOS, and `0`
++elsewhere. Use `BUILTIN_STIKJIT=0` to build with the earlier toolchain or without
++the helper. This removes any previously embedded helper and StikJIT framework
++from the staging bundle. The helper is not platform-patched into simulator,
++tvOS, or Catalyst builds.
++
++`scripts/build-stikjit-helper.sh` downloads the pinned StikJIT 2.0.1 source into
++the ignored `depends/stikjit/2.0.1` cache and verifies its SHA-256 before
++extraction. Install XcodeGen (`brew install xcodegen`) alongside the normal
++build tools. The script applies the MPL-2.0 replacements in `JITHelper/StikJIT/`,
++builds the framework with XcodeGen/Xcode, compiles the helper, and copies Swift
++runtime dependencies. It derives the helper's
++bundle ID and versions from the built host's Info.plist. The final layout is:
++
++```text
++AngelAuraAmethyst.app/
++  Frameworks/StikJIT.framework/
++  Frameworks/AmethystPairing.framework/
++  Frameworks/libswift*.dylib          (when required by swift-stdlib-tool)
++  PlugIns/AmethystJITHelper.appex/
++    AmethystJITHelper
++    Info.plist
++```
++
++SideStore must re-sign the helper and framework as well as the host. The host
++reads the helper's installed bundle identifier rather than assuming that the
++original identifier survives re-signing. The existing manual `make codesign`
++path is not a substitute for provisioning this extension; use SideStore to
++install this IPA, or supply appropriate extension provisioning in your own
++signing pipeline.
++
++## GitHub Actions
++
++The **Development build** workflow runs on pushes and pull requests, including
++new commits to an existing pull request. It can also be started manually:
++
++1. Commit and push all changes, including `JITHelper`, `scripts`, `tests`, and
++   `.github/workflows`. Enable Actions in the fork if GitHub has disabled them.
++2. Open **Actions → Development build → Run workflow** and select the branch.
++3. After a successful run, download the `org.angelauramc.amethyst-ios.ipa`
++   artifact and extract the IPA from its ZIP wrapper.
++4. Install the IPA directly using SideStore and keep app extensions. Continue
++   with the pairing setup above.
++
++The shared `build.yml` job uses GitHub's hosted **`xcode-27`** ARM64 image and
++selects **Xcode 27.1**. It installs Zulu JDK 8, GNU make, `ldid`, XcodeGen, and CMake
++3.31.10. No self-hosted Mac, Apple developer certificate secret, or manual
++dependency setup is required. The image is currently a
++[public preview](https://github.com/actions/runner-images/issues/14404), so its
++availability and installed Xcode versions are controlled by GitHub.
++
++iOS builds explicitly set `BUILTIN_STIKJIT=1`. Both the full and slimmed IPA,
++their TrollStore variants, and debug symbols are uploaded. The full IPA includes
++Java 8, 17, 21, and 25; slimmed packages require runtimes to be installed
++separately. SideStore users should choose the regular full IPA artifact above.
++The helper's Debug dSYM is uploaded separately and excluded from the extension;
++debug-symbol binaries cannot be recursively signed as executable code.
++The manually triggered **Release build** reuses the same job with `RELEASE=1`
++and retains the iOS, tvOS, and simulator matrix. Only the iOS device packages
++embed the helper.
++
++CI fixes the host bundle identifier to the literal
++`org.angelauramc.amethyst.95J8WZ4TN8` before compilation, matching the existing
++upstream Debug IPA. The helper inherits this identifier with `.JITHelper`
++appended. The suffix is part of the app's installation identity, independent
++of the account used to sign it; it is not used as the CI signing team.
++Development and Release builds use the same identifier, and artifact filenames
++remain unchanged. Package validation rejects any output that loses this
++identifier. SideStore must use the same signing account as the existing app
++when installing an update.
++
++CI runs the packaging smoke tests before compilation. After packaging,
++`scripts/verify-ci-packages.py` checks every expected archive, its runtime
++variant, helper executable and metadata, and the StikJIT framework. Missing or
++incomplete packages fail the job before upload. JRE directories and the pinned
++source archive are cached; the StikJIT checksum is still checked on cache
++hits. The IPA is prepared for re-signing during installation with SideStore.
++
++Local smoke tests and workflow linting do not establish a successful macOS
++build or device compatibility. The workflow must complete on GitHub and the
++resulting IPA still needs the device validation described below.
++
++The pairing framework is built separately with the pinned MIT idevice static
++library/header used by StikDebug commit
++`7a80dfce28eeb501faca6498d1746949ac921e74`. Both downloads are SHA-256 verified,
++including cache hits. It is loaded only when the user starts pairing on iOS 27
++or later. Package checks also require its executable, matching bundle ID,
++Bonjour service, and background audio declaration.
++
++## Process lifetime and credentials
++
++The host sends property-list-compatible request values through `NSExtension`.
++Its coordinator retains the request after debugger attachment: `enableJIT`
++does not return until the script detaches, which may be after JVM setup or,
++with "Keep attached" enabled, at the end of the session. Waiting for that
++return before launching Java would deadlock. The readiness callback instead
++uses Amethyst's existing JIT detection; the existing Java launcher then
++performs the executable-memory breakpoint protocol.
++
++Only one helper operation runs at a time. Errors, helper interruptions,
++cancellation, or a ten-minute startup deadline clear the pending operation
++without starting Java or changing JIT methods. The startup deadline stops
++applying once the debugger is ready. Preparation results are informational;
++every game launch checks the current process again.
++
++The imported remote pairing file is stored with
++`kSecAttrAccessibleWhenUnlockedThisDeviceOnly` in the host's Keychain. It is not
++written into Documents. Each request passes its bytes to the helper, which
++writes a protected temporary file and deletes it when the operation returns.
++Temporary records left by a cancelled or crashed helper are removed at its
++next request.
++The helper keeps only the DDI cache persistently. Request payloads and pairing
++contents are not logged.
++
++## Dependency and validation
++
++- [StikJIT 2.0.1](https://github.com/StikDebug/StikJIT/tree/2.0.1), MPL-2.0.
++- Source revision: `b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a`.
++- Source archive SHA-256:
++  `c0aa8df8b65998cc16d45130d004ca0e1f2ae6b6a0c737486bd832a8d4dd390a`.
++- StikJIT bundles idevice (MIT); notices are in the app's `licenses` resources.
++- Architecture/API reference:
++  [upstream integration guide](https://github.com/StikDebug/StikJIT/blob/2.0.1/INTEGRATION.md).
++
++The source build fixes StikJIT's nine-hex-digit page addresses, which truncate
++high JVM mappings such as `0x7000000000`. It retains batches of 128 writes,
++uses full-width addresses with matching checksums, checks every remote reply,
++and raises JavaScript errors on preparation failures. The Universal JIT script
++also rejects failed allocations or preparation before returning an address or
++detaching. The upstream prebuilt framework does not contain these fixes.
++
++The tests run with `python -m unittest discover -s tests -v` and Bash. Packaging
++tests use toolchain doubles to check archive rejection, replacement source,
++helper metadata, runpaths, Swift-runtime staging, and the SideStore layout.
++On macOS, a native Swift regression executable exercises the actual packet and
++batch implementation with high JVM addresses, checksums, unaligned ranges,
++transport errors, and rejected writes. An optimized JavaScriptCore test runs
++the actual ScriptRunner with a mock remote transport to verify callback
++lifetime and error propagation through Swift/JavaScript. Node.js protocol tests check that the
++Universal script cannot return an unprepared region or detach after failure.
++These checks do not execute iOS code or establish device compatibility.
++
++Before distributing, build on macOS and validate on a directly SideStore-signed
++device: complete on-device pairing and enter the notification PIN on iOS 27,
++cancel and time out pairing while waiting for a connection or PIN, confirm a
++failed attempt preserves the saved record, import a remote pairing file,
++prepare the DDI, start a vanilla game,
++retry after a VPN/pairing error, cancel a pending attempt, relaunch after a
++device reboot, and exercise the "Keep attached" setting. iOS 27 behavior and
++extension provisioning require that device validation.
+diff --git a/scripts/build-ondevice-pairing.sh b/scripts/build-ondevice-pairing.sh
+new file mode 100644
+index 0000000000..b90380cbc2
+--- /dev/null
++++ b/scripts/build-ondevice-pairing.sh
+@@ -0,0 +1,73 @@
++#!/bin/bash
++set -euo pipefail
++
++mode="$1"
++source_dir="$2"
++work_dir="$3"
++sdk_path="${4:-}"
++configuration="${5:-Debug}"
++
++# MIT idevice FFI, pinned to the same header and static library used by StikDebug.
++revision=7a80dfce28eeb501faca6498d1746949ac921e74
++cache="$source_dir/depends/ondevice-pairing/$revision"
++framework="$work_dir/AmethystPairing.framework"
++app="$work_dir/AngelAuraAmethyst.app"
++
++case "$mode" in
++    build)
++        mkdir -p "$cache"
++        for name in idevice.h libidevice_ffi.a; do
++            if [ "$name" = idevice.h ]; then
++                expected=696286794e8cf1c18a91d4dab5046cef4d9bae352f5e7a1ad33fbc0ba30d7ab4
++            else
++                expected=4db23fe1d342927b9480bb9a8577f219994365621dc28aa0018e23ea1990ecc8
++            fi
++            if [ ! -f "$cache/$name" ]; then
++                curl --fail --location --retry 3 \
++                    "https://raw.githubusercontent.com/StikDebug/StikDebug/$revision/StikDebug/idevice/$name" \
++                    --output "$cache/$name.part"
++                mv "$cache/$name.part" "$cache/$name"
++            fi
++            actual="$(shasum -a 256 "$cache/$name" | cut -d ' ' -f 1)"
++            if [ "$actual" != "$expected" ]; then
++                echo "On-device pairing $name checksum mismatch." >&2
++                exit 1
++            fi
++        done
++        rm -rf "$framework"
++        mkdir -p "$framework"
++        optimization=-O0
++        if [ "$configuration" = Release ]; then optimization=-O2; fi
++        xcrun --sdk iphoneos clang -target arm64-apple-ios17.4 -isysroot "$sdk_path" \
++            -fobjc-arc -fblocks "$optimization" -dynamiclib -Wl,-dead_strip \
++            -I "$cache" "$source_dir/JITPairing/AmethystPairing.m" "$cache/libidevice_ffi.a" \
++            -framework Foundation -framework UIKit -framework AVFoundation \
++            -framework UserNotifications -framework Security -framework SystemConfiguration \
++            -liconv -lresolv -lz \
++            -install_name @rpath/AmethystPairing.framework/AmethystPairing \
++            -o "$framework/AmethystPairing"
++        python3 - "$framework/Info.plist" "$app/Info.plist" <<'PY'
++import plistlib
++import sys
++from pathlib import Path
++host = plistlib.loads(Path(sys.argv[2]).read_bytes())
++info = {
++    "CFBundleIdentifier": host["CFBundleIdentifier"] + ".Pairing",
++    "CFBundleExecutable": "AmethystPairing",
++    "CFBundleName": "AmethystPairing",
++    "CFBundlePackageType": "FMWK",
++    "CFBundleInfoDictionaryVersion": "6.0",
++    "CFBundleVersion": host["CFBundleVersion"],
++    "CFBundleShortVersionString": host["CFBundleShortVersionString"],
++    "MinimumOSVersion": "17.4",
++}
++Path(sys.argv[1]).write_bytes(plistlib.dumps(info))
++PY
++        ;;
++    embed)
++        mkdir -p "$app/Frameworks"
++        rm -rf "$app/Frameworks/AmethystPairing.framework"
++        cp -R "$framework" "$app/Frameworks/"
++        ;;
++    *) echo "Usage: $0 build|embed SOURCE_DIR WORK_DIR [SDK_PATH] [Debug|Release]" >&2; exit 2 ;;
++esac
+diff --git a/scripts/build-stikjit-helper.sh b/scripts/build-stikjit-helper.sh
+new file mode 100644
+index 0000000000..6b6ac99459
+--- /dev/null
++++ b/scripts/build-stikjit-helper.sh
+@@ -0,0 +1,88 @@
++#!/bin/bash
++set -euo pipefail
++
++mode="$1"
++source_dir="$2"
++work_dir="$3"
++sdk_path="${4:-}"
++configuration="${5:-Debug}"
++
++version=2.0.1
++revision=b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a
++checksum=c0aa8df8b65998cc16d45130d004ca0e1f2ae6b6a0c737486bd832a8d4dd390a
++cache_dir="$source_dir/depends/stikjit/$version"
++upstream="$work_dir/StikJIT-source"
++framework="$work_dir/StikJIT.xcarchive/Products/Library/Frameworks/StikJIT.framework"
++helper="$work_dir/AmethystJITHelper.appex"
++app="$work_dir/AngelAuraAmethyst.app"
++
++case "$mode" in
++    build)
++        rm -rf "$helper"
++        mkdir -p "$cache_dir" "$helper"
++        archive="$cache_dir/StikJIT-source.tar.gz"
++        if [ ! -f "$archive" ]; then
++            curl --fail --location --retry 3 \
++                "https://codeload.github.com/StikDebug/StikJIT/tar.gz/$revision" \
++                --output "$archive.part"
++            mv "$archive.part" "$archive"
++        fi
++        actual="$(shasum -a 256 "$archive" | cut -d ' ' -f 1)"
++        if [ "$actual" != "$checksum" ]; then
++            echo "StikJIT archive checksum mismatch. Remove $archive and retry." >&2
++            exit 1
++        fi
++        rm -rf "$upstream" "$work_dir/StikJIT.xcarchive"
++        mkdir -p "$upstream"
++        tar -xz -C "$upstream" --strip-components=1 < "$archive"
++        # MPL-2.0 replacements are kept in-tree, so the exact modified source
++        # remains available with each Amethyst revision.
++        cp "$source_dir/JITHelper/StikJIT/"*.swift "$upstream/Sources/"
++        (
++            cd "$upstream"
++            xcodegen generate
++            xcodebuild -quiet archive -project StikJIT.xcodeproj -scheme StikJIT \
++                -configuration Release -destination 'generic/platform=iOS' \
++                -archivePath "$work_dir/StikJIT" \
++                SKIP_INSTALL=NO BUILD_LIBRARY_FOR_DISTRIBUTION=YES \
++                CODE_SIGNING_ALLOWED=NO APPLICATION_EXTENSION_API_ONLY=YES
++        )
++        plutil -insert AmethystJITMemoryFix -string full-width-v1 "$framework/Info.plist"
++        xcrun --sdk iphoneos clang -target arm64-apple-ios17.4 \
++            -isysroot "$sdk_path" -fobjc-arc -fapplication-extension \
++            -c "$source_dir/JITHelper/main.m" -o "$work_dir/AmethystJITHelper-main.o"
++        optimization=(-Onone -g)
++        if [ "$configuration" = Release ]; then optimization=(-O); fi
++        xcrun --sdk iphoneos swiftc -sdk "$sdk_path" -target arm64-apple-ios17.4 \
++            -swift-version 5 -application-extension -parse-as-library -emit-executable \
++            "${optimization[@]}" -F "$(dirname "$framework")" \
++            -framework StikJIT -framework UIKit \
++            -Xlinker -rpath -Xlinker @executable_path/../../Frameworks \
++            -Xlinker -rpath -Xlinker /usr/lib/swift \
++            "$source_dir/JITHelper/AmethystJITHelper.swift" "$work_dir/AmethystJITHelper-main.o" \
++            -o "$work_dir/AmethystJITHelper"
++        # swiftc -g also emits a sibling dSYM. Keep build outputs outside the
++        # extension so recursive signing never encounters its MH_DSYM binary.
++        mv -f "$work_dir/AmethystJITHelper" "$helper/AmethystJITHelper"
++        cp "$source_dir/JITHelper/Info.plist" "$helper/Info.plist"
++        bundle_id="$(plutil -extract CFBundleIdentifier raw -o - "$app/Info.plist")"
++        plutil -replace CFBundleIdentifier -string "$bundle_id.JITHelper" "$helper/Info.plist"
++        for key in CFBundleShortVersionString CFBundleVersion; do
++            value="$(plutil -extract "$key" raw -o - "$app/Info.plist")"
++            plutil -replace "$key" -string "$value" "$helper/Info.plist"
++        done
++        ;;
++    embed)
++        mkdir -p "$app/PlugIns" "$app/Frameworks"
++        rm -rf "$app/PlugIns/AmethystJITHelper.appex"
++        cp -R "$helper" "$app/PlugIns/"
++        # Keep the framework in the host's Frameworks directory, where
++        # SideStore and AltStore discover it for re-signing.
++        cp -R "$framework" "$app/Frameworks/"
++        xcrun swift-stdlib-tool --copy --platform iphoneos \
++            --scan-executable "$app/PlugIns/AmethystJITHelper.appex/AmethystJITHelper" \
++            --scan-folder "$app/Frameworks/StikJIT.framework" \
++            --destination "$app/Frameworks"
++        ;;
++    *) echo "Usage: $0 build|embed SOURCE_DIR WORK_DIR [SDK_PATH] [Debug|Release]" >&2; exit 2 ;;
++esac
+diff --git a/scripts/verify-ci-packages.py b/scripts/verify-ci-packages.py
+new file mode 100644
+index 0000000000..c8076bc438
+--- /dev/null
++++ b/scripts/verify-ci-packages.py
+@@ -0,0 +1,110 @@
++"""Reject incomplete CI packages before uploading downloadable artifacts."""
++
++import argparse
++from pathlib import Path
++import plistlib
++import sys
++import zipfile
++
++
++APP = "Payload/AngelAuraAmethyst.app/"
++HELPER = APP + "PlugIns/AmethystJITHelper.appex/"
++FRAMEWORK = APP + "Frameworks/StikJIT.framework/"
++PAIRING = APP + "Frameworks/AmethystPairing.framework/"
++PLATFORMS = ("ios", "tvos", "iossimulator", "tvossimulator")
++
++
++def require_file(archive, name):
++    try:
++        info = archive.getinfo(name)
++    except KeyError:
++        raise ValueError(f"Missing {name}") from None
++    if info.file_size == 0 or info.is_dir():
++        raise ValueError(f"Empty file: {name}")
++
++
++def verify_archive(path, *, builtin_jit, slimmed, expected_bundle_id=None):
++    with zipfile.ZipFile(path) as archive:
++        names = archive.namelist()
++        if any(part.endswith(".dSYM") for name in names for part in name.split("/")):
++            raise ValueError("Package contains build-only dSYM debug symbols")
++        host = plistlib.loads(archive.read(APP + "Info.plist"))
++        if expected_bundle_id is not None and host.get("CFBundleIdentifier") != expected_bundle_id:
++            raise ValueError(f"Host CFBundleIdentifier must be {expected_bundle_id!r}, "
++                             f"got {host.get('CFBundleIdentifier')!r}")
++        require_file(archive, APP + host["CFBundleExecutable"])
++        if slimmed:
++            if any(name.startswith(APP + "java_runtimes/") for name in names):
++                raise ValueError("Slimmed package contains Java runtimes")
++        else:
++            for version in (8, 17, 21, 25):
++                require_file(archive, APP + f"java_runtimes/java-{version}-openjdk/release")
++
++        if not builtin_jit:
++            if any(name.startswith((HELPER, FRAMEWORK, PAIRING)) for name in names):
++                raise ValueError("Non-iOS package contains the iOS JIT helper or framework")
++            return
++
++        require_file(archive, HELPER + "Info.plist")
++        helper = plistlib.loads(archive.read(HELPER + "Info.plist"))
++        expected = {
++            "CFBundleIdentifier": host["CFBundleIdentifier"] + ".JITHelper",
++            "CFBundleShortVersionString": host["CFBundleShortVersionString"],
++            "CFBundleVersion": host["CFBundleVersion"],
++            "CFBundlePackageType": "XPC!",
++        }
++        for key, value in expected.items():
++            if helper.get(key) != value:
++                raise ValueError(f"Helper {key} must be {value!r}, got {helper.get(key)!r}")
++        extension = helper.get("NSExtension", {})
++        if (extension.get("NSExtensionPointIdentifier") != "com.apple.ar.viewer"
++                or extension.get("NSExtensionPrincipalClass") != "AmethystJITHelperHandler"):
++            raise ValueError("Incorrect JIT extension entry point")
++        require_file(archive, HELPER + helper["CFBundleExecutable"])
++        require_file(archive, FRAMEWORK + "Info.plist")
++        require_file(archive, FRAMEWORK + "StikJIT")
++        framework = plistlib.loads(archive.read(FRAMEWORK + "Info.plist"))
++        if framework.get("AmethystJITMemoryFix") != "full-width-v1":
++            raise ValueError("StikJIT framework is missing the full-width JIT memory fix")
++        require_file(archive, PAIRING + "Info.plist")
++        require_file(archive, PAIRING + "AmethystPairing")
++        pairing = plistlib.loads(archive.read(PAIRING + "Info.plist"))
++        if pairing.get("CFBundleIdentifier") != host["CFBundleIdentifier"] + ".Pairing":
++            raise ValueError("Pairing framework CFBundleIdentifier does not match the host")
++        if ("_remotepairing-pairable-host._tcp" not in host.get("NSBonjourServices", [])
++                or "audio" not in host.get("UIBackgroundModes", [])):
++            raise ValueError("On-device pairing requires Bonjour and background audio declarations")
++
++
++def verify_packages(directory, platform, *, expected_bundle_id=None):
++    suffixes = [".ipa"] if platform != "tvos" else []
++    if platform in ("ios", "tvos"):
++        suffixes.append("-trollstore.tipa")
++    for slimmed in (False, True):
++        bundle = "org.angelauramc.amethyst" + (".slimmed" if slimmed else "")
++        for suffix in suffixes:
++            pattern = f"{bundle}-*-{platform}{suffix}"
++            paths = list(directory.glob(pattern))
++            if len(paths) != 1:
++                raise ValueError(f"Expected one {pattern}, found {len(paths)}")
++            verify_archive(paths[0], builtin_jit=platform == "ios", slimmed=slimmed,
++                           expected_bundle_id=expected_bundle_id)
++            print(f"Verified {paths[0].name}")
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("platform", choices=PLATFORMS)
++    parser.add_argument("--artifacts", type=Path, default=Path("artifacts"))
++    parser.add_argument("--bundle-id", help="Required host bundle identifier for every package")
++    args = parser.parse_args()
++    try:
++        verify_packages(args.artifacts, args.platform, expected_bundle_id=args.bundle_id)
++    except (ValueError, KeyError, OSError, zipfile.BadZipFile, plistlib.InvalidFileException) as error:
++        print(f"Package validation failed: {error}", file=sys.stderr)
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tests/stikjit_memory_tests.swift b/tests/stikjit_memory_tests.swift
+new file mode 100644
+index 0000000000..020e7d8f07
+--- /dev/null
++++ b/tests/stikjit_memory_tests.swift
+@@ -0,0 +1,76 @@
++import Foundation
++
++@main
++struct MemoryTests {
++    static func packets(_ buffer: [UInt8]) -> [String] {
++        String(decoding: buffer, as: UTF8.self).split(separator: "$").map(String.init)
++    }
++
++    static func main() throws {
++        // Include the JVM's RX mapping and failing code page from hs_err.
++        let addresses: [UInt64] = [0x100004000, 0x7000000000, 0x7007534000, UInt64.max]
++        for address in addresses {
++            let packet = String(decoding: JITMemory.packet(address: address), as: UTF8.self)
++            let hex = String(address, radix: 16)
++            let body = "M" + String(repeating: "0", count: 16 - hex.count) + hex + ",1:69"
++            let checksum = body.utf8.reduce(0) { ($0 + Int($1)) % 256 }
++            precondition(packet == "$" + body + "#" + String(format: "%02x", checksum))
++        }
++
++        var batches = [[UInt8]]()
++        var received = 0
++        let count = try JITMemory.prepare(address: 0x7000000000, length: 129 * JITMemory.pageSize,
++            send: { batches.append($0) }, receive: { received += 1; return "OK" })
++        precondition(count == 129 && received == 129 && batches.count == 2)
++        precondition(packets(batches[0]).count == 128 && packets(batches[1]).count == 1)
++        let all = batches.flatMap(packets)
++        for (page, packet) in all.enumerated() {
++            let address = UInt64(0x7000000000) + UInt64(page) * JITMemory.pageSize
++            precondition(packet.hasPrefix("M000000" + String(address, radix: 16) + ",1:69#"))
++        }
++
++        batches = []
++        let crossing = try JITMemory.prepare(address: 0x7000003fff, length: 2,
++            send: { batches.append($0) }, receive: { "OK" })
++        precondition(crossing == 2 && packets(batches[0]).count == 2)
++        precondition(packets(batches[0])[0].hasPrefix("M0000007000000000,"))
++        precondition(packets(batches[0])[1].hasPrefix("M0000007000004000,"))
++
++        // A remote E response used to be silently counted as a blessed page.
++        for response in ["E01", "", "unexpected"] {
++            var sends = 0
++            var reads = 0
++            do {
++                try JITMemory.prepare(address: 0x7000000000, length: 129 * JITMemory.pageSize,
++                    send: { _ in sends += 1 }, receive: {
++                        reads += 1
++                        return reads == 2 ? response : "OK"
++                    })
++                preconditionFailure("Rejected memory write was accepted")
++            } catch JITMemory.Failure.rejectedWrite(let address, let detail) {
++                precondition(address == 0x7000004000 && detail == response)
++                precondition(sends == 1 && reads == 2)
++            }
++        }
++
++        enum TransportError: Error { case disconnected }
++        for failSend in [true, false] {
++            do {
++                try JITMemory.prepare(address: 0x7000000000, length: JITMemory.pageSize,
++                    send: { _ in if failSend { throw TransportError.disconnected } },
++                    receive: { throw TransportError.disconnected })
++                preconditionFailure("Transport failure was accepted")
++            } catch TransportError.disconnected {}
++        }
++
++        do {
++            try JITMemory.prepare(address: UInt64.max, length: 2,
++                send: { _ in preconditionFailure("Overflow sent a packet") }, receive: { "OK" })
++            preconditionFailure("Overflow was accepted")
++        } catch JITMemory.Failure.invalidRange {}
++        let empty = try JITMemory.prepare(address: 0, length: 0,
++            send: { _ in preconditionFailure("Empty range sent a packet") }, receive: { "OK" })
++        precondition(empty == 0)
++        print("JIT memory address, checksum, batch, alignment and failure tests passed")
++    }
++}
+diff --git a/tests/stikjit_script_runner_tests.swift b/tests/stikjit_script_runner_tests.swift
+new file mode 100644
+index 0000000000..a64728c30c
+--- /dev/null
++++ b/tests/stikjit_script_runner_tests.swift
+@@ -0,0 +1,110 @@
++// Real JavaScriptCore/Swift callbacks, with only the remote transport replaced.
++import Foundation
++import Darwin
++
++enum StikJIT {
++    enum Script {
++        case regression
++        var name: String { "regression" }
++    }
++}
++enum StikJITError: LocalizedError {
++    case scriptUnavailable
++    case scriptExecution(String)
++    var errorDescription: String? {
++        switch self {
++        case .scriptUnavailable: return "JavaScriptCore unavailable"
++        case .scriptExecution(let message): return message
++        }
++    }
++}
++enum BundledScript {
++    static func source(for script: StikJIT.Script) throws -> String { Transport.source }
++}
++struct IdeviceFfiError {}
++enum IdeviceFFI {
++    static func consume(_ error: UnsafeMutablePointer<IdeviceFfiError>, fallback: String) -> StikJITError {
++        error.deallocate()
++        return .scriptExecution("Disconnected: " + fallback)
++    }
++}
++enum Transport {
++    static var source = ""
++    static var replies = [String]()
++    static var buffers = [[UInt8]]()
++    static var progress = [String]()
++    static var failCommand = false
++    static var failSend = false
++    static var failRead = false
++    static func error() -> UnsafeMutablePointer<IdeviceFfiError> { .allocate(capacity: 1) }
++}
++func debugserver_command_new(_ name: UnsafePointer<CChar>, _ argv: UnsafePointer<UnsafePointer<CChar>?>?, _ count: Int) -> OpaquePointer? {
++    OpaquePointer(strdup(name))
++}
++func debugserver_command_free(_ command: OpaquePointer) { free(UnsafeMutableRawPointer(command)) }
++func idevice_string_free(_ value: UnsafeMutablePointer<CChar>) { free(value) }
++func debug_proxy_send_command(_ proxy: OpaquePointer, _ command: OpaquePointer,
++                              _ response: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<IdeviceFfiError>? {
++    if Transport.failCommand { return Transport.error() }
++    response.pointee = strdup("OK")
++    return nil
++}
++func debug_proxy_send_raw(_ proxy: OpaquePointer, _ bytes: UnsafePointer<UInt8>, _ count: UInt) -> UnsafeMutablePointer<IdeviceFfiError>? {
++    if Transport.failSend { return Transport.error() }
++    Transport.buffers.append(Array(UnsafeBufferPointer(start: bytes, count: Int(count))))
++    return nil
++}
++func debug_proxy_read_response(_ proxy: OpaquePointer,
++                             _ response: UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> UnsafeMutablePointer<IdeviceFfiError>? {
++    if Transport.failRead { return Transport.error() }
++    response.pointee = strdup(Transport.replies.isEmpty ? "OK" : Transport.replies.removeFirst())
++    return nil
++}
++
++@main
++struct ScriptRunnerTests {
++    static func run(_ source: String) throws {
++        Transport.source = source
++        Transport.buffers = []
++        Transport.progress = []
++        // Match JITSession's temporary instance and compile with optimization.
++        try ScriptRunner(targetPID: 42, debugProxy: OpaquePointer(bitPattern: 1)!,
++            script: .regression, progress: { Transport.progress.append($0) }).run()
++    }
++    static func mustStop(_ source: String, message: String) throws {
++        do {
++            try run(source + "; log('continued after failure')")
++            preconditionFailure("Native error was swallowed")
++        } catch {
++            precondition(error.localizedDescription.contains(message), error.localizedDescription)
++            precondition(!Transport.progress.contains("continued after failure"))
++        }
++    }
++    static func main() throws {
++        try run("""
++            if (get_pid() !== 42) throw new Error('ScriptRunner released');
++            if (send_command('qTest') !== 'OK') throw new Error('command failed');
++            if (prepare_memory_region(0x7000000000, 0x8000) !== 'OK') throw new Error('prepare failed');
++            log('callbacks complete');
++            """)
++        precondition(Transport.progress.contains("callbacks complete"))
++        let expected = JITMemory.packet(address: 0x7000000000) + JITMemory.packet(address: 0x7000004000)
++        precondition(Transport.buffers == [expected])
++
++        Transport.replies = ["E01"]
++        try mustStop("prepare_memory_region(0x7000000000, 0x8000)", message: "0x7000000000: E01")
++        Transport.failSend = true
++        try mustStop("prepare_memory_region(0x7000000000, 0x8000)", message: "debug_proxy_send_raw")
++        Transport.failSend = false
++        Transport.failRead = true
++        try mustStop("prepare_memory_region(0x7000000000, 0x8000)", message: "debug_proxy_read_response")
++        Transport.failRead = false
++        Transport.failCommand = true
++        try mustStop("send_command('qTest')", message: "send_command")
++        Transport.failCommand = false
++        for argument in ["NaN", "Infinity", "-1", "1.5", "9007199254740992"] {
++            try mustStop("prepare_memory_region(\(argument), 16384)", message: "Invalid JIT memory range")
++        }
++        print("Optimized ScriptRunner lifetime and real JavaScriptCore error propagation passed")
++    }
++}
+diff --git a/tests/test_ci_packages.py b/tests/test_ci_packages.py
+new file mode 100644
+index 0000000000..dc1968d068
+--- /dev/null
++++ b/tests/test_ci_packages.py
+@@ -0,0 +1,153 @@
++"""Check CI rejects archives that SideStore cannot install with built-in JIT."""
++
++from contextlib import redirect_stdout
++import importlib.util
++import io
++from pathlib import Path
++import plistlib
++import tempfile
++import unittest
++import zipfile
++
++
++ROOT = Path(__file__).resolve().parents[1]
++SPEC = importlib.util.spec_from_file_location("verify_ci_packages", ROOT / "scripts/verify-ci-packages.py")
++VERIFY = importlib.util.module_from_spec(SPEC)
++SPEC.loader.exec_module(VERIFY)
++
++
++class CIPackageTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory(prefix="amethyst-ci-")
++        self.addCleanup(self.temp.cleanup)
++        self.directory = Path(self.temp.name)
++
++    def fixture(self, *, builtin_jit=True, slimmed=False, bundle_id="dev.example.amethyst"):
++        host = {
++            "CFBundleIdentifier": bundle_id,
++            "CFBundleExecutable": "AngelAuraAmethyst",
++            "CFBundleVersion": "527",
++            "CFBundleShortVersionString": "2.3.4",
++            "NSBonjourServices": ["_remotepairing-pairable-host._tcp"],
++            "UIBackgroundModes": ["audio"],
++        }
++        files = {
++            VERIFY.APP + "Info.plist": plistlib.dumps(host),
++            VERIFY.APP + "AngelAuraAmethyst": b"host fixture",
++        }
++        if not slimmed:
++            for version in (8, 17, 21, 25):
++                files[VERIFY.APP + f"java_runtimes/java-{version}-openjdk/release"] = b"runtime fixture"
++        if builtin_jit:
++            helper = plistlib.loads((ROOT / "JITHelper/Info.plist").read_bytes())
++            for key in ("CFBundleVersion", "CFBundleShortVersionString"):
++                helper[key] = host[key]
++            helper["CFBundleIdentifier"] = host["CFBundleIdentifier"] + ".JITHelper"
++            files.update({
++                VERIFY.HELPER + "Info.plist": plistlib.dumps(helper),
++                VERIFY.HELPER + "AmethystJITHelper": b"helper fixture",
++                VERIFY.FRAMEWORK + "Info.plist": plistlib.dumps({"CFBundleExecutable": "StikJIT",
++                    "AmethystJITMemoryFix": "full-width-v1"}),
++                VERIFY.FRAMEWORK + "StikJIT": b"framework fixture",
++                VERIFY.PAIRING + "Info.plist": plistlib.dumps({
++                    "CFBundleIdentifier": bundle_id + ".Pairing"}),
++                VERIFY.PAIRING + "AmethystPairing": b"pairing framework fixture",
++            })
++        return files
++
++    def write_archive(self, files, name="fixture.ipa"):
++        path = self.directory / name
++        with zipfile.ZipFile(path, "w") as archive:
++            for member, contents in files.items():
++                archive.writestr(member, contents)
++        return path
++
++    def test_all_platform_package_sets(self):
++        bundle_id = "org.angelauramc.amethyst.95J8WZ4TN8"
++        for platform in VERIFY.PLATFORMS:
++            with self.subTest(platform=platform):
++                suffixes = (".ipa", "-trollstore.tipa") if platform == "ios" else (
++                    ("-trollstore.tipa",) if platform == "tvos" else (".ipa",))
++                for slimmed in (False, True):
++                    bundle = "org.angelauramc.amethyst" + (".slimmed" if slimmed else "")
++                    for suffix in suffixes:
++                        self.write_archive(self.fixture(builtin_jit=platform == "ios", slimmed=slimmed,
++                                                        bundle_id=bundle_id),
++                            f"{bundle}-1.0-{platform}{suffix}")
++                with redirect_stdout(io.StringIO()):
++                    VERIFY.verify_packages(self.directory, platform, expected_bundle_id=bundle_id)
++
++    def test_changed_installation_identifier_is_rejected(self):
++        for builtin_jit in (False, True):
++            for slimmed in (False, True):
++                with self.subTest(builtin_jit=builtin_jit, slimmed=slimmed):
++                    files = self.fixture(builtin_jit=builtin_jit, slimmed=slimmed,
++                                         bundle_id="org.angelauramc.amethyst")
++                    with self.assertRaisesRegex(ValueError, "Host CFBundleIdentifier"):
++                        VERIFY.verify_archive(self.write_archive(files), builtin_jit=builtin_jit,
++                            slimmed=slimmed, expected_bundle_id="org.angelauramc.amethyst.95J8WZ4TN8")
++
++    def test_unpatched_stikjit_framework_is_rejected(self):
++        files = self.fixture()
++        files[VERIFY.FRAMEWORK + "Info.plist"] = plistlib.dumps({"CFBundleExecutable": "StikJIT"})
++        with self.assertRaisesRegex(ValueError, "full-width JIT memory fix"):
++            VERIFY.verify_archive(self.write_archive(files), builtin_jit=True, slimmed=False)
++
++    def test_missing_or_empty_helper_files_are_rejected(self):
++        for member in (VERIFY.HELPER + "Info.plist", VERIFY.HELPER + "AmethystJITHelper",
++                       VERIFY.FRAMEWORK + "Info.plist", VERIFY.FRAMEWORK + "StikJIT",
++                       VERIFY.PAIRING + "Info.plist", VERIFY.PAIRING + "AmethystPairing"):
++            for empty in (False, True):
++                with self.subTest(member=member, empty=empty):
++                    files = self.fixture()
++                    if empty:
++                        files[member] = b""
++                    else:
++                        del files[member]
++                    with self.assertRaisesRegex(ValueError, "Missing|Empty"):
++                        VERIFY.verify_archive(self.write_archive(files), builtin_jit=True, slimmed=False)
++
++    def test_stale_extension_metadata_is_rejected(self):
++        for key in ("CFBundleIdentifier", "CFBundleVersion", "CFBundleShortVersionString"):
++            with self.subTest(key=key):
++                files = self.fixture()
++                helper = plistlib.loads(files[VERIFY.HELPER + "Info.plist"])
++                helper[key] = "stale"
++                files[VERIFY.HELPER + "Info.plist"] = plistlib.dumps(helper)
++                with self.assertRaisesRegex(ValueError, key):
++                    VERIFY.verify_archive(self.write_archive(files), builtin_jit=True, slimmed=False)
++
++    def test_wrong_runtime_variant_is_rejected(self):
++        for slimmed in (False, True):
++            with self.subTest(slimmed=slimmed):
++                with self.assertRaisesRegex(ValueError, "runtimes|java_runtimes"):
++                    VERIFY.verify_archive(self.write_archive(self.fixture(slimmed=not slimmed)),
++                        builtin_jit=True, slimmed=slimmed)
++
++    def test_non_ios_package_cannot_contain_ios_helper(self):
++        with self.assertRaisesRegex(ValueError, "Non-iOS"):
++            VERIFY.verify_archive(self.write_archive(self.fixture()), builtin_jit=False, slimmed=False)
++
++    def test_missing_build_outputs_are_rejected(self):
++        with self.assertRaisesRegex(ValueError, "Expected one"):
++            VERIFY.verify_packages(self.directory, "ios")
++
++    def test_debug_symbols_cannot_be_embedded_in_extension(self):
++        files = self.fixture()
++        files[VERIFY.HELPER + "AmethystJITHelper.dSYM/Contents/Resources/DWARF/AmethystJITHelper"] = b"debug fixture"
++        with self.assertRaisesRegex(ValueError, "dSYM"):
++            VERIFY.verify_archive(self.write_archive(files), builtin_jit=True, slimmed=False)
++
++    def test_missing_pairing_permissions_are_rejected(self):
++        for key in ("NSBonjourServices", "UIBackgroundModes"):
++            with self.subTest(key=key):
++                files = self.fixture()
++                host = plistlib.loads(files[VERIFY.APP + "Info.plist"])
++                del host[key]
++                files[VERIFY.APP + "Info.plist"] = plistlib.dumps(host)
++                with self.assertRaisesRegex(ValueError, "Bonjour and background audio"):
++                    VERIFY.verify_archive(self.write_archive(files), builtin_jit=True, slimmed=False)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_ondevice_pairing_packaging.py b/tests/test_ondevice_pairing_packaging.py
+new file mode 100644
+index 0000000000..b63767a346
+--- /dev/null
++++ b/tests/test_ondevice_pairing_packaging.py
+@@ -0,0 +1,88 @@
++"""Check pairing framework integrity checks and its independently signable layout."""
++
++import os
++from pathlib import Path
++import plistlib
++import subprocess
++import tempfile
++import unittest
++
++from test_stikjit_packaging import BASH, ROOT
++
++
++TOOL = r'''
++import os, pathlib, sys
++tool, *args = sys.argv[1:]
++if tool == "curl":
++    pathlib.Path(args[args.index("--output") + 1]).write_bytes(b"download fixture")
++elif tool == "shasum":
++    expected = ("696286794e8cf1c18a91d4dab5046cef4d9bae352f5e7a1ad33fbc0ba30d7ab4"
++        if args[-1].endswith("idevice.h") else
++        "4db23fe1d342927b9480bb9a8577f219994365621dc28aa0018e23ea1990ecc8")
++    print(("0" * 64 if os.environ.get("PAIRING_TEST_CORRUPT") else expected) + "  " + args[-1])
++elif tool == "xcrun":
++    pathlib.Path(args[args.index("-o") + 1]).write_bytes(b"compiled pairing fixture")
++'''
++
++
++@unittest.skipUnless(BASH, "Bash is required for packaging smoke tests")
++class OnDevicePairingPackagingTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory(prefix="amethyst-pairing-")
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name) / "source with spaces"
++        self.work = self.root / "Natives/build"
++        self.app = self.work / "AngelAuraAmethyst.app"
++        self.app.mkdir(parents=True)
++        (self.app / "Info.plist").write_bytes(plistlib.dumps({
++            "CFBundleIdentifier": "org.angelauramc.amethyst.95J8WZ4TN8",
++            "CFBundleVersion": "1", "CFBundleShortVersionString": "1.0"}))
++        self.bin = Path(self.temp.name) / "bin"
++        self.bin.mkdir()
++        (self.bin / "tool.py").write_text(TOOL, encoding="utf-8")
++        # Use the same Python interpreter for the real plist-writing build step.
++        for name in ("curl", "shasum", "xcrun", "python3"):
++            command = ('exec "$PAIRING_TEST_PYTHON" "$@"' if name == "python3" else
++                'exec "$PAIRING_TEST_PYTHON" "$PAIRING_TEST_TOOL" ' + name + ' "$@"')
++            stub = self.bin / name
++            stub.write_text("#!/bin/bash\n" + command + "\n", encoding="utf-8")
++            stub.chmod(0o755)
++        import sys
++        path = self.bin.as_posix()
++        if os.name == "nt":
++            path = "/" + path[0].lower() + path[2:]
++        self.env = dict(os.environ, PAIRING_TEST_BIN=path,
++            PAIRING_TEST_PYTHON=Path(sys.executable).as_posix(),
++            PAIRING_TEST_TOOL=(self.bin / "tool.py").as_posix(), MSYS_NO_PATHCONV="1")
++
++    def run_script(self, mode):
++        return subprocess.run([BASH, "-c", 'export PATH="$PAIRING_TEST_BIN:$PATH"; exec bash "$@"', "--",
++            (ROOT / "scripts/build-ondevice-pairing.sh").as_posix(), mode, self.root.as_posix(),
++            self.work.as_posix(), "/fake SDK", "Debug"], env=self.env,
++            capture_output=True, text=True, timeout=30)
++
++    def test_build_and_embed_keep_framework_signable_and_match_host(self):
++        for mode in ("build", "embed"):
++            result = self.run_script(mode)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        framework = self.app / "Frameworks/AmethystPairing.framework"
++        info = plistlib.loads((framework / "Info.plist").read_bytes())
++        self.assertEqual(info["CFBundleIdentifier"], "org.angelauramc.amethyst.95J8WZ4TN8.Pairing")
++        self.assertEqual(info["CFBundleVersion"], "1")
++        self.assertEqual(info["CFBundleExecutable"], "AmethystPairing")
++        self.assertEqual((framework / "AmethystPairing").read_bytes(), b"compiled pairing fixture")
++        self.assertFalse(any(p.name.endswith(".dSYM") for p in framework.rglob("*")))
++
++    def test_corrupt_dependency_is_rejected_before_framework_build(self):
++        self.env["PAIRING_TEST_CORRUPT"] = "1"
++        result = self.run_script("build")
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn("checksum mismatch", result.stderr)
++        self.assertFalse((self.work / "AmethystPairing.framework").exists())
++
++    def test_embedding_requires_a_built_framework(self):
++        self.assertNotEqual(self.run_script("embed").returncode, 0)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_stikjit_memory.py b/tests/test_stikjit_memory.py
+new file mode 100644
+index 0000000000..f71cbaf185
+--- /dev/null
++++ b/tests/test_stikjit_memory.py
+@@ -0,0 +1,55 @@
++"""Run the real native packet/batch implementation on the macOS CI host."""
++
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++import tempfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++SWIFTC = shutil.which("swiftc")
++NODE = shutil.which("node")
++
++
++@unittest.skipUnless(SWIFTC, "Swift compiler required; exercised on macOS CI")
++class StikJITMemoryTests(unittest.TestCase):
++    def test_full_width_addresses_and_failures(self):
++        with tempfile.TemporaryDirectory(prefix="amethyst-jit-memory-") as temp:
++            executable = str(Path(temp) / "jit-memory-tests")
++            build = subprocess.run([SWIFTC, str(ROOT / "JITHelper/StikJIT/JITMemory.swift"),
++                                    str(ROOT / "tests/stikjit_memory_tests.swift"), "-o", executable],
++                                   capture_output=True, text=True, timeout=120)
++            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
++            run = subprocess.run([executable], capture_output=True, text=True, timeout=30)
++            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++
++    @unittest.skipUnless(sys.platform == "darwin", "JavaScriptCore callbacks require macOS")
++    def test_optimized_script_runner_callbacks_and_errors(self):
++        with tempfile.TemporaryDirectory(prefix="amethyst-jit-script-") as temp:
++            # Replace only the C transport import; run the actual ScriptRunner
++            # with JavaScriptCore and the transport doubles in the Swift harness.
++            runner = Path(temp) / "ScriptRunner.swift"
++            source = (ROOT / "JITHelper/StikJIT/ScriptRunner.swift").read_text(encoding="utf-8")
++            runner.write_text(source.replace("@_implementationOnly import idevice", ""), encoding="utf-8")
++            executable = str(Path(temp) / "jit-script-tests")
++            build = subprocess.run([SWIFTC, "-O", "-swift-version", "5", "-framework", "JavaScriptCore",
++                str(ROOT / "JITHelper/StikJIT/JITMemory.swift"), str(runner),
++                str(ROOT / "tests/stikjit_script_runner_tests.swift"), "-o", executable],
++                capture_output=True, text=True, timeout=120)
++            self.assertEqual(build.returncode, 0, build.stdout + build.stderr)
++            run = subprocess.run([executable], capture_output=True, text=True, timeout=30)
++            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++
++
++@unittest.skipUnless(NODE, "Node.js required for Universal JIT protocol tests")
++class UniversalJITTests(unittest.TestCase):
++    def test_failed_preparation_cannot_return_or_detach(self):
++        run = subprocess.run([NODE, str(ROOT / "tests/universal_jit_tests.js")],
++                             capture_output=True, text=True, timeout=30)
++        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/test_stikjit_packaging.py b/tests/test_stikjit_packaging.py
+new file mode 100644
+index 0000000000..9011e41b21
+--- /dev/null
++++ b/tests/test_stikjit_packaging.py
+@@ -0,0 +1,174 @@
++"""Exercise helper packaging without requiring an Apple toolchain or network."""
++
++import json
++import io
++import os
++from pathlib import Path
++import plistlib
++import shutil
++import subprocess
++import sys
++import tempfile
++import tarfile
++import unittest
++
++
++ROOT = Path(__file__).resolve().parents[1]
++BASH = shutil.which("bash") or (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else None)
++SHA256 = "c0aa8df8b65998cc16d45130d004ca0e1f2ae6b6a0c737486bd832a8d4dd390a"
++
++# These doubles emulate tool outputs, not compilation. Real cp/tar execute so
++# extension layout and metadata failures remain visible to the tests.
++TOOL = r'''
++import json, os, pathlib, plistlib, shutil, sys
++tool, *args = sys.argv[1:]
++with open(os.environ["STIKJIT_TEST_LOG"], "a", encoding="utf-8") as log:
++    log.write(json.dumps([tool, *args]) + "\n")
++if tool == "shasum":
++    print(os.environ["STIKJIT_TEST_SHA"] + "  " + args[-1])
++elif tool == "curl":
++    shutil.copyfile(os.environ["STIKJIT_TEST_ARCHIVE"], args[args.index("--output") + 1])
++elif tool == "plutil":
++    path = pathlib.Path(args[-1])
++    data = plistlib.loads(path.read_bytes())
++    if args[0] == "-extract":
++        print(data[args[1]])
++    else:
++        data[args[1]] = args[args.index("-string") + 1]
++        path.write_bytes(plistlib.dumps(data))
++elif tool == "xcodebuild":
++    archive = pathlib.Path(args[args.index("-archivePath") + 1] + ".xcarchive")
++    framework = archive / "Products/Library/Frameworks/StikJIT.framework"
++    framework.mkdir(parents=True)
++    (framework / "StikJIT").write_bytes(b"framework fixture")
++    (framework / "universal.js").write_text("fixture script")
++    (framework / "Info.plist").write_bytes(plistlib.dumps({"CFBundleExecutable": "StikJIT"}))
++elif tool == "xcrun":
++    if "swift-stdlib-tool" in args:
++        destination = pathlib.Path(args[args.index("--destination") + 1])
++        (destination / "libswiftCore.dylib").write_bytes(b"swift runtime fixture")
++    else:
++        output = pathlib.Path(args[args.index("-o") + 1])
++        output.write_bytes(b"compiled helper fixture")
++        if "swiftc" in args and "-g" in args:
++            dwarf = pathlib.Path(str(output) + ".dSYM") / "Contents/Resources/DWARF"
++            dwarf.mkdir(parents=True, exist_ok=True)
++            (dwarf / output.name).write_bytes(b"non-loadable MH_DSYM fixture")
++'''
++
++
++@unittest.skipUnless(BASH, "Bash is required for packaging smoke tests")
++class StikJITPackagingTests(unittest.TestCase):
++    def setUp(self):
++        self.temp = tempfile.TemporaryDirectory(prefix="amethyst-stikjit-")
++        self.addCleanup(self.temp.cleanup)
++        self.root = Path(self.temp.name) / "source with spaces"
++        self.work = self.root / "Natives" / "build"
++        self.app = self.work / "AngelAuraAmethyst.app"
++        self.app.mkdir(parents=True)
++        shutil.copytree(ROOT / "JITHelper", self.root / "JITHelper")
++        host = {
++            "CFBundleIdentifier": "dev.example.amethyst.RENAMED",
++            "CFBundleShortVersionString": "2.3.4",
++            "CFBundleVersion": "527",
++        }
++        (self.app / "Info.plist").write_bytes(plistlib.dumps(host))
++        self.archive = Path(self.temp.name) / "source-fixture.tar.gz"
++        with tarfile.open(self.archive, "w:gz") as archive:
++            for name, contents in [("project.yml", b"fixture project"),
++                                   ("Sources/ScriptRunner.swift", b"unpatched upstream fixture")]:
++                info = tarfile.TarInfo("StikJIT-fixture/" + name)
++                info.size = len(contents)
++                archive.addfile(info, io.BytesIO(contents))
++        self.bin = Path(self.temp.name) / "bin"
++        self.bin.mkdir()
++        tool = self.bin / "tool.py"
++        tool.write_text(TOOL, encoding="utf-8")
++        for name in ["xcrun", "xcodegen", "xcodebuild", "plutil", "shasum", "curl"]:
++            stub = self.bin / name
++            stub.write_text('#!/bin/bash\nexec "$STIKJIT_TEST_PYTHON" "$STIKJIT_TEST_TOOL" ' + name + ' "$@"\n', encoding="utf-8")
++            stub.chmod(0o755)
++        self.log = self.bin / "calls.jsonl"
++        test_bin = self.bin.as_posix()
++        if os.name == "nt":
++            test_bin = "/" + test_bin[0].lower() + test_bin[2:]
++        self.env = dict(os.environ,
++            STIKJIT_TEST_BIN=test_bin,
++            STIKJIT_TEST_PYTHON=Path(sys.executable).as_posix(),
++            STIKJIT_TEST_TOOL=tool.as_posix(),
++            STIKJIT_TEST_LOG=self.log.as_posix(),
++            STIKJIT_TEST_ARCHIVE=self.archive.as_posix(),
++            STIKJIT_TEST_SHA=SHA256,
++            MSYS_NO_PATHCONV="1")
++
++    def run_script(self, mode, configuration="Debug"):
++        wrapper = 'export PATH="$STIKJIT_TEST_BIN:$PATH"; test "$(command -v curl)" = "$STIKJIT_TEST_BIN/curl" || exit 99; exec bash "$@"'
++        return subprocess.run([BASH, "-c", wrapper, "--", (ROOT / "scripts/build-stikjit-helper.sh").as_posix(),
++            mode, self.root.as_posix(), self.work.as_posix(), "/fake iPhoneOS.sdk", configuration],
++            env=self.env, capture_output=True, text=True, timeout=30)
++
++    def calls(self):
++        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
++
++    def test_build_and_embed_preserve_signable_layout_and_metadata(self):
++        for mode in ["build", "embed"]:
++            result = self.run_script(mode)
++            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        helper = self.app / "PlugIns/AmethystJITHelper.appex"
++        info = plistlib.loads((helper / "Info.plist").read_bytes())
++        self.assertEqual(info["CFBundleIdentifier"], "dev.example.amethyst.RENAMED.JITHelper")
++        self.assertEqual(info["CFBundleShortVersionString"], "2.3.4")
++        self.assertEqual(info["CFBundleVersion"], "527")
++        self.assertEqual(info["MinimumOSVersion"], "17.4")
++        self.assertEqual(info["NSExtension"]["NSExtensionPrincipalClass"], "AmethystJITHelperHandler")
++        self.assertEqual(info["NSExtension"]["NSExtensionPointIdentifier"], "com.apple.ar.viewer")
++        self.assertTrue((helper / "AmethystJITHelper").is_file())
++        self.assertTrue((self.work / "AmethystJITHelper.dSYM/Contents/Resources/DWARF/AmethystJITHelper").is_file())
++        self.assertFalse(any(path.name.endswith(".dSYM") for path in self.app.rglob("*")))
++        self.assertEqual((self.app / "Frameworks/StikJIT.framework/StikJIT").read_bytes(), b"framework fixture")
++        framework_info = plistlib.loads((self.app / "Frameworks/StikJIT.framework/Info.plist").read_bytes())
++        self.assertEqual(framework_info["AmethystJITMemoryFix"], "full-width-v1")
++        self.assertTrue((self.app / "Frameworks/libswiftCore.dylib").is_file())
++        self.assertFalse((helper / "Frameworks").exists())
++        swift = next(call for call in self.calls() if "swiftc" in call)
++        self.assertIn("@executable_path/../../Frameworks", swift)
++        self.assertIn("arm64-apple-ios17.4", swift)
++        self.assertIn("-application-extension", swift)
++        self.assertIn("-Onone", swift)
++        download = next(call for call in self.calls() if call[0] == "curl")
++        self.assertIn("https://codeload.github.com/StikDebug/StikJIT/tar.gz/b3e01a30ded4cd0b27cf1b6bd42f123bbdf49c3a", download)
++        # Prove the source actually compiled is the patched implementation.
++        for name in ("ScriptRunner.swift", "JITMemory.swift"):
++            self.assertEqual((self.work / "StikJIT-source/Sources" / name).read_bytes(),
++                             (ROOT / "JITHelper/StikJIT" / name).read_bytes())
++        build = next(call for call in self.calls() if call[0] == "xcodebuild")
++        self.assertIn("APPLICATION_EXTENSION_API_ONLY=YES", build)
++
++    def test_corrupted_archive_is_rejected_before_extraction_or_compilation(self):
++        self.env["STIKJIT_TEST_SHA"] = "0" * 64
++        result = self.run_script("build")
++        self.assertNotEqual(result.returncode, 0)
++        self.assertIn("checksum mismatch", result.stderr)
++        self.assertFalse(any(call[0] in ("xcodegen", "xcodebuild", "xcrun") for call in self.calls()))
++        self.assertFalse((self.work / "StikJIT-source").exists())
++
++    def test_cached_archive_is_still_verified_and_release_uses_optimization(self):
++        result = self.run_script("build")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        result = self.run_script("build", "Release")
++        self.assertEqual(result.returncode, 0, result.stderr)
++        calls = self.calls()
++        self.assertEqual(sum(call[0] == "curl" for call in calls), 1)
++        self.assertEqual(sum(call[0] == "shasum" for call in calls), 2)
++        swift = [call for call in calls if "swiftc" in call][-1]
++        self.assertIn("-O", swift)
++        self.assertNotIn("-Onone", swift)
++
++    def test_embed_fails_if_helper_was_not_built(self):
++        result = self.run_script("embed")
++        self.assertNotEqual(result.returncode, 0)
++        self.assertFalse((self.app / "PlugIns/AmethystJITHelper.appex").exists())
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/tests/universal_jit_tests.js b/tests/universal_jit_tests.js
+new file mode 100644
+index 0000000000..6d0d3661e1
+--- /dev/null
++++ b/tests/universal_jit_tests.js
+@@ -0,0 +1,83 @@
++const assert = require('node:assert/strict');
++const fs = require('node:fs');
++const path = require('node:path');
++const vm = require('node:vm');
++
++const instruction = Buffer.alloc(4);
++instruction.writeUInt32LE((0xd4200000 | (0xf00d << 5)) >>> 0);
++const brk = instruction.toString('hex');
++let commands = [];
++let prepared = [];
++let allocation = '7000000000';
++let preparation = 'OK';
++let registerWrite = 'OK';
++const context = vm.createContext({
++    get_pid: () => 42,
++    log: () => {},
++    send_command(command) {
++        commands.push(command);
++        if (command === 'c') {
++            return 'T05thread:1;20:0000010000000000;10:0000000000000000;00:0000000000000000;01:0000000000000000;';
++        }
++        if (command.startsWith('m')) return brk;
++        if (command.startsWith('_M')) return allocation;
++        if (command.startsWith('P0=')) return registerWrite;
++        return 'OK';
++    },
++    prepare_memory_region(address, length) {
++        assert.equal(typeof address, 'number');
++        assert.equal(typeof length, 'number');
++        prepared.push([address, length]);
++        return preparation;
++    },
++});
++const resources = path.join(__dirname, '../Natives/resources');
++// The initial synthetic BRK requests detach so the real top-level loop exits.
++vm.runInContext(fs.readFileSync(path.join(resources, 'UniversalJIT26.js'), 'utf8'), context);
++vm.runInContext(fs.readFileSync(path.join(resources, 'UniversalJIT26Extension.js'), 'utf8'), context);
++function reset() {
++    commands = [];
++    prepared = [];
++    vm.runInContext("pc = 0x10000n; tid = '1'; x0 = 0n; x1 = 0x8000n;", context);
++}
++function prepare() { vm.runInContext('JIT26PrepareRegion()', context); }
++
++reset();
++prepare();
++assert.deepEqual(prepared, [[0x7000000000, 0x8000]]);
++assert(commands.includes('P0=0000000070000000;thread:1;'));
++reset();
++vm.runInContext('x0 = 0x7007534000n', context);
++prepare();
++assert.deepEqual(prepared, [[0x7007534000, 0x8000]]);
++assert(commands.includes('P0=0040530770000000;thread:1;'));
++assert(!commands.some(command => command.startsWith('_M')));
++
++for (allocationError of ['E01', '', '0', 'not-an-address']) {
++    reset();
++    allocation = allocationError;
++    assert.throws(prepare, /Failed to allocate RX memory/);
++    assert.equal(prepared.length, 0);
++    assert(!commands.some(command => command.startsWith('P0=')));
++}
++allocation = '7000000000';
++for (preparationError of ['E01', '']) {
++    reset();
++    preparation = preparationError;
++    assert.throws(prepare, /Failed to prepare JIT memory/);
++    assert(!commands.some(command => command.startsWith('P0=')));
++    // The legacy JVM command must also avoid detaching after a failed write.
++    reset();
++    vm.runInContext('detachAfterFirstBr = true; x0 = 0x8000n', context);
++    assert.throws(() => vm.runInContext('legacyCommands[0x69]()', context), /Failed to prepare JIT memory/);
++    assert(!commands.includes('D'));
++}
++preparation = 'OK';
++registerWrite = 'E01';
++reset();
++assert.throws(prepare, /Failed to return JIT memory address/);
++registerWrite = 'OK';
++reset();
++vm.runInContext('detachAfterFirstBr = true; x0 = 0x8000n; legacyCommands[0x69]()', context);
++assert(commands.indexOf('D') > commands.findIndex(command => command.startsWith('P0=')));
++console.log('Universal JIT high address and failure tests passed');
